@@ -5,10 +5,10 @@ Subject: [PATCH 04/14] ggml-cuda: add Wave32-native gfx1030 quantized-KV GQA
  FlashAttention for B=1..8
 
 ---
- ggml/src/ggml-cuda/fattn-rdna2.cuh | 696 +++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/fattn-rdna2.cuh | 700 +++++++++++++++++++++++++++++
  ggml/src/ggml-cuda/fattn-vec.cuh   |  77 ++++
  ggml/src/ggml-cuda/fattn.cu        |   7 +-
- 3 files changed, 779 insertions(+), 1 deletion(-)
+ 3 files changed, 783 insertions(+), 1 deletion(-)
  create mode 100644 ggml/src/ggml-cuda/fattn-rdna2.cuh
 
 diff --git a/ggml/src/ggml-cuda/fattn-rdna2.cuh b/ggml/src/ggml-cuda/fattn-rdna2.cuh
@@ -16,7 +16,7 @@ new file mode 100644
 index 0000000..d241e25
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-rdna2.cuh
-@@ -0,0 +1,696 @@
+@@ -0,0 +1,700 @@
 +#pragma once
 +
 +#include "common.cuh"
@@ -700,7 +700,11 @@ index 0000000..d241e25
 +              s21,  s22,  s23,
 +              ne31, ne32, ne33,
 +              s31,  s32,  s33, bias);
++#if defined(GGML_USE_HIP)
 +    __builtin_trap();
++#else
++    NO_DEVICE_CODE;
++#endif
 +#endif // defined(FLASH_ATTN_AVAILABLE) && defined(GGML_USE_HIP) && defined(RDNA2)
 +}
 +

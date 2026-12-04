@@ -156,7 +156,7 @@ index 8c3f688..34b76ef 100644
                  if constexpr (pre_deq_v_smem) {
                      const half2 * V_row_h2 = V_smem_h2 + r * V_deq_stride;
  #pragma unroll
-@@ -753,8 +797,10 @@ template <int D, int ncols1, int ncols2, int nwarps, ggml_type type_K, ggml_type
+@@ -757,8 +801,10 @@ template <int D, int ncols1, int ncols2, int nwarps, ggml_type type_K, ggml_type
      bool use_half2_vkq = true, bool pre_deq_v_smem = false, bool split_kv_smem = false>
  static void ggml_cuda_flash_attn_ext_rdna2_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float logit_softcap) {
      constexpr size_t nbytes_shared = 0;
