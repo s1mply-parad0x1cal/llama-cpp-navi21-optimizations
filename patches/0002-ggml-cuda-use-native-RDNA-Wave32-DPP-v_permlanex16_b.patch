@@ -1,0 +1,283 @@
+From 5a19b2430d10ca6b43e567bd7c5a676a179a3656 Mon Sep 17 00:00:00 2001
+From: Kenneth Perry <63813991+s1mply-parad0x1cal@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 19:54:15 -0500
+Subject: [PATCH 02/14] ggml-cuda: use native RDNA Wave32 DPP,
+ v_permlanex16_b32, and v_pk_max_f16
+
+---
+ ggml/src/ggml-cuda/common.cuh     | 105 ++++++++++++++++++++++++++++--
+ ggml/src/ggml-cuda/fattn-tile.cuh |   6 +-
+ ggml/src/ggml-cuda/fattn-vec.cuh  |   5 +-
+ ggml/src/ggml-cuda/vendors/hip.h  |  37 ++++++++---
+ 4 files changed, 132 insertions(+), 21 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 08b0d07..8fc5477 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -525,7 +525,7 @@ struct ggml_cuda_unroll<1> {
+ };
+ 
+ // If only_lane0_is_used is set to true, then the performance can be better but only lane 0 is guaranteed to have the correct result.
+-template<typename T, int width, bool only_lane0_is_used = false>
++template<typename T, int width, bool only_lane0_is_used = false, bool allow_permlane = true>
+ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
+ #if defined(GGML_USE_HIP)
+     if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
+@@ -550,6 +550,11 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
+             }
+         }
+         if constexpr (width == 32) {
++#if defined(RDNA)
++            if constexpr (allow_permlane) {
++                return x + ggml_hip_permlanex16<only_lane0_is_used, true>(x);
++            }
++#endif // defined(RDNA)
+             return x + ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
+         }
+         return x;
+@@ -573,9 +578,9 @@ static __device__ __forceinline__ int warp_reduce_sum(int x) {
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+ }
+ 
+-template<int width = WARP_SIZE, bool only_lane0_is_used = false>
++template<int width = WARP_SIZE, bool only_lane0_is_used = false, bool allow_permlane = true>
+ static __device__ __forceinline__ float warp_reduce_sum(float x) {
+-    return warp_reduce_sum_impl<float, width, only_lane0_is_used>(x);
++    return warp_reduce_sum_impl<float, width, only_lane0_is_used, allow_permlane>(x);
+ }
+ 
+ template<int width = WARP_SIZE, bool only_lane0_is_used = false>
+@@ -588,6 +593,29 @@ static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ half2 warp_reduce_sum(half2 a) {
+ #ifdef FP16_AVAILABLE
++#if defined(GGML_USE_HIP)
++    if constexpr (width <= 32 && width <= ggml_cuda_get_physical_warp_size()) {
++        static_assert(width >= 2 && width <= 32 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 32");
++        a = __hadd2(a, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032, true>(a));
++        if constexpr (width >= 4) {
++            a = __hadd2(a, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301, true>(a));
++        }
++        if constexpr (width >= 8) {
++            a = __hadd2(a, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR, true>(a));
++        }
++        if constexpr (width >= 16) {
++            a = __hadd2(a, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8, true>(a));
++        }
++        if constexpr (width == 32) {
++#if defined(RDNA)
++            a = __hadd2(a, ggml_hip_permlanex16<false, true>(a));
++#else
++            a = __hadd2(a, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(a));
++#endif // defined(RDNA)
++        }
++        return a;
++    }
++#endif // defined(GGML_USE_HIP)
+ #pragma unroll
+     for (int offset = width/2; offset > 0; offset >>= 1) {
+         a = __hadd2(a, ggml_cuda_shfl_xor(a, offset, width));
+@@ -626,10 +654,43 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
+     }
+ }
+ 
+-template<int width = WARP_SIZE>
++template<int width = WARP_SIZE, int start_offset = 1, bool allow_permlane = true>
+ static __device__ __forceinline__ float warp_reduce_max(float x) {
++#if defined(GGML_USE_HIP)
++    if constexpr (allow_permlane && width <= 64 && width <= ggml_cuda_get_physical_warp_size() &&
++                  (width == 1 || (width >= 2 && (width & (width - 1)) == 0))) {
++        static_assert(start_offset >= 1 && (start_offset & (start_offset - 1)) == 0, "start_offset must be a power of two");
++        if constexpr (width >= 2 && start_offset <= 1) {
++            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032, false>(x));
++        }
++        if constexpr (width >= 4 && start_offset <= 2) {
++            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301, false>(x));
++        }
++        if constexpr (width >= 8 && start_offset <= 4) {
++            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR, false>(x));
++        }
++        if constexpr (width >= 16 && start_offset <= 8) {
++            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8, false>(x));
++        }
++        if constexpr (width == 64 && start_offset <= 32) {
++            if constexpr (start_offset <= 16) {
++                x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15, false>(x));
++            }
++            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31, false>(x));
++            return ggml_cuda_shfl(x, 63, 64);
++        }
++        if constexpr (width == 32 && start_offset <= 16) {
++#if defined(RDNA)
++            return fmaxf(x, ggml_hip_permlanex16<false, false>(x));
++#else
++            return fmaxf(x, ggml_cuda_shfl_xor(x, 16, 32));
++#endif // defined(RDNA)
++        }
++        return x;
++    }
++#endif // defined(GGML_USE_HIP)
+ #pragma unroll
+-    for (int offset = width/2; offset > 0; offset >>= 1) {
++    for (int offset = start_offset; offset < width; offset <<= 1) {
+         x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, width));
+     }
+     return x;
+@@ -781,7 +842,13 @@ static __device__ __forceinline__ half ggml_cuda_hmax(const half a, const half b
+ 
+ static __device__ __forceinline__ half2 ggml_cuda_hmax2(const half2 a, const half2 b) {
+ #if defined(GGML_USE_HIP)
++#if defined(RDNA) || defined(CDNA) || defined(GCN5)
++    half2 ret;
++    asm("v_pk_max_f16 %0, %1, %2" : "=v"(ret) : "v"(a), "v"(b));
++    return ret;
++#else
+     return half2(__hmax(a.x, b.x), __hmax(a.y, b.y));
++#endif // defined(RDNA) || defined(CDNA) || defined(GCN5)
+ #elif CUDART_VERSION >= CUDART_HMAX
+     return __hmax2(a, b);
+ #else
+@@ -794,11 +861,39 @@ static __device__ __forceinline__ half2 ggml_cuda_hmax2(const half2 a, const hal
+ 
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ half2 warp_reduce_max(half2 x) {
++#ifdef FP16_AVAILABLE
++#if defined(GGML_USE_HIP)
++    if constexpr (width <= 32 && width <= ggml_cuda_get_physical_warp_size()) {
++        static_assert(width >= 2 && width <= 32 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 32");
++        x = ggml_cuda_hmax2(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032, false>(x));
++        if constexpr (width >= 4) {
++            x = ggml_cuda_hmax2(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301, false>(x));
++        }
++        if constexpr (width >= 8) {
++            x = ggml_cuda_hmax2(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR, false>(x));
++        }
++        if constexpr (width >= 16) {
++            x = ggml_cuda_hmax2(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8, false>(x));
++        }
++        if constexpr (width == 32) {
++#if defined(RDNA)
++            x = ggml_cuda_hmax2(x, ggml_hip_permlanex16<false, false>(x));
++#else
++            x = ggml_cuda_hmax2(x, ggml_cuda_shfl_xor(x, 16, 32));
++#endif // defined(RDNA)
++        }
++        return x;
++    }
++#endif // defined(GGML_USE_HIP)
+ #pragma unroll
+    for (int offset = width/2; offset > 0; offset >>= 1) {
+        x = ggml_cuda_hmax2(x, ggml_cuda_shfl_xor(x, offset, width));
+    }
+    return x;
++#else
++   NO_DEVICE_CODE;
++   return x;
++#endif // FP16_AVAILABLE
+ }
+ 
+ #if (defined(CUDART_VERSION) && CUDART_VERSION < CUDART_HMASK) || defined(GGML_USE_HIP) || \
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 83eb95e..f384f93 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -557,7 +557,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+             }
+         }
+ 
+-        KQ_max_new[jc0] = warp_reduce_max<warp_size>(KQ_max_new[jc0]);
++        KQ_max_new[jc0] = warp_reduce_max<warp_size, 1, false>(KQ_max_new[jc0]);
+     }
+ 
+     if constexpr (np == 1) {
+@@ -570,7 +570,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+         }
+         __syncthreads();
+         KQ_max_new[0] = KQ_max_new_shared[(threadIdx.y & ~(np-1)) + threadIdx.x % np];
+-        KQ_max_new[0] = warp_reduce_max<np>(KQ_max_new[0]);
++        KQ_max_new[0] = warp_reduce_max<np, 1, false>(KQ_max_new[0]);
+     }
+ 
+     // Calculate KQ softmax, write to shared KQ buffer, re-scale VKQ accumulators:
+@@ -922,7 +922,7 @@ static __global__ void flash_attn_tile(
+ 
+ #pragma unroll
+     for (int jc0 = 0; jc0 < cpw; ++jc0) {
+-        KQ_sum[jc0] = warp_reduce_sum<warp_size>(KQ_sum[jc0]);
++        KQ_sum[jc0] = warp_reduce_sum<warp_size, false, false>(KQ_sum[jc0]);
+     }
+ 
+     if constexpr (np > 1) {
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index 0ea46cc..61b4ad9 100644
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -327,10 +327,7 @@ static __global__ void flash_attn_ext_vec(
+                 KQ_reg[j] += slope*m;
+                 KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
+             }
+-#pragma unroll
+-            for (int offset = bias_indexed ? 1 : nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
+-                KQ_max_new[j] = fmaxf(KQ_max_new[j], ggml_cuda_shfl_xor(KQ_max_new[j], offset, WARP_SIZE));
+-            }
++            KQ_max_new[j] = warp_reduce_max<WARP_SIZE, bias_indexed ? 1 : nthreads_KQ>(KQ_max_new[j]);
+             const float KQ_max_scale = expf(KQ_max[j] - KQ_max_new[j]);
+             KQ_max[j] = KQ_max_new[j];
+ 
+diff --git a/ggml/src/ggml-cuda/vendors/hip.h b/ggml/src/ggml-cuda/vendors/hip.h
+index e4382db..04975d7 100644
+--- a/ggml/src/ggml-cuda/vendors/hip.h
++++ b/ggml/src/ggml-cuda/vendors/hip.h
+@@ -346,20 +346,39 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
+ // DS swizzle mask codes.
+ #define GGML_HIP_SWIZZLE_SWAP16      0x401F // XOR16 within each 32-lane group
+ 
+-template <int dpp_ctrl, typename T>
++template <int dpp_ctrl, bool bound_ctrl = true, typename T>
+ static __device__ __forceinline__ T ggml_hip_dpp_update(T x) {
+     static_assert(sizeof(T) == 4, "DPP updates require 32-bit values");
+-    union { T t; int i; } value;
+-    value.t = x;
+-    value.i = __builtin_amdgcn_update_dpp(value.i, value.i, dpp_ctrl, 0xf, 0xf, true);
+-    return value.t;
++    int i;
++    __builtin_memcpy(&i, &x, sizeof(i));
++    i = __builtin_amdgcn_update_dpp(i, i, dpp_ctrl, 0xf, 0xf, bound_ctrl);
++    T out;
++    __builtin_memcpy(&out, &i, sizeof(out));
++    return out;
+ }
+ 
+ template <int swizzle_mask, typename T>
+ static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
+     static_assert(sizeof(T) == 4, "DS swizzle requires 32-bit values");
+-    union { T t; int i; } value;
+-    value.t = x;
+-    value.i = __builtin_amdgcn_ds_swizzle(value.i, swizzle_mask);
+-    return value.t;
++    int i;
++    __builtin_memcpy(&i, &x, sizeof(i));
++    i = __builtin_amdgcn_ds_swizzle(i, swizzle_mask);
++    T out;
++    __builtin_memcpy(&out, &i, sizeof(out));
++    return out;
+ }
++
++#if defined(RDNA)
++template <bool only_lane0_is_used = false, bool bound_ctrl = true, typename T>
++static __device__ __forceinline__ T ggml_hip_permlanex16(T x) {
++    static_assert(sizeof(T) == 4, "permlanex16 requires 32-bit values");
++    int i;
++    __builtin_memcpy(&i, &x, sizeof(i));
++    constexpr unsigned int sel_lo = only_lane0_is_used ? 0u : 0x76543210u;
++    constexpr unsigned int sel_hi = only_lane0_is_used ? 0u : 0xfedcba98u;
++    i = __builtin_amdgcn_permlanex16(i, i, sel_lo, sel_hi, false, bound_ctrl);
++    T out;
++    __builtin_memcpy(&out, &i, sizeof(out));
++    return out;
++}
++#endif // defined(RDNA)
+-- 
+2.56.1
+

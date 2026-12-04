@@ -1,0 +1,232 @@
+From 4e7c7f24d289729c48dbbefcc55077f74c9a9934 Mon Sep 17 00:00:00 2001
+From: Kenneth Perry <63813991+s1mply-parad0x1cal@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:28:38 -0500
+Subject: [PATCH 14/14] ggml-cuda: add F16 KV support to Wave32-native RDNA2
+ FlashAttention
+
+---
+ ggml/src/ggml-cuda/fattn-rdna2.cuh | 78 ++++++++++++++++++++++++------
+ ggml/src/ggml-cuda/fattn-vec.cuh   |  6 +--
+ ggml/src/ggml-cuda/fattn.cu        | 18 ++++---
+ 3 files changed, 76 insertions(+), 26 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-rdna2.cuh b/ggml/src/ggml-cuda/fattn-rdna2.cuh
+index 8c3f688..34b76ef 100644
+--- a/ggml/src/ggml-cuda/fattn-rdna2.cuh
++++ b/ggml/src/ggml-cuda/fattn-rdna2.cuh
+@@ -9,7 +9,9 @@
+ 
+ template <ggml_type type>
+ static constexpr __device__ __host__ int ggml_cuda_fattn_rdna2_row_bytes(const int D) {
+-    if constexpr (type == GGML_TYPE_Q8_0) {
++    if constexpr (type == GGML_TYPE_F16) {
++        return D * int(sizeof(half));
++    } else if constexpr (type == GGML_TYPE_Q8_0) {
+         return (D / QK8_0) * int(sizeof(block_q8_0));
+     } else if constexpr (type == GGML_TYPE_Q4_0) {
+         return (D / QK4_0) * int(sizeof(block_q4_0));
+@@ -116,14 +118,32 @@ static __device__ __forceinline__ int ggml_cuda_fattn_rdna2_align_mode(const cha
+     return 2;
+ }
+ 
+-template <ggml_type type_K, int W, int cpw>
++template <ggml_type type_K, int W, int cpw, int q_i32_c, int q_i32_k, int q_ds_c, int q_h2_c, int q_h2_k>
+ static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
+         const char * GGML_CUDA_RESTRICT K_row,
+         const int sub_lane,
+-        const int (&Q_i32)[cpw][8],
+-        const float2 (&Q_ds)[cpw],
++        const int (&Q_i32)[q_i32_c][q_i32_k],
++        const float2 (&Q_ds)[q_ds_c],
++        const half2 (&Q_h2)[q_h2_c][q_h2_k],
+         float (&out_terms)[cpw]) {
+-    if constexpr (type_K == GGML_TYPE_Q8_0) {
++    if constexpr (type_K == GGML_TYPE_F16) {
++        const uint2 * blk_u2 = (const uint2 *) (K_row + sub_lane * 64);
++#pragma unroll
++        for (int jc0 = 0; jc0 < cpw; ++jc0) {
++            out_terms[jc0] = 0.0f;
++        }
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const uint2 v2 = blk_u2[i];
++            const half2 kh0 = *((const half2 *) &v2.x);
++            const half2 kh1 = *((const half2 *) &v2.y);
++#pragma unroll
++            for (int jc0 = 0; jc0 < cpw; ++jc0) {
++                ggml_cuda_mad(out_terms[jc0], kh0, Q_h2[jc0][2 * i + 0]);
++                ggml_cuda_mad(out_terms[jc0], kh1, Q_h2[jc0][2 * i + 1]);
++            }
++        }
++    } else if constexpr (type_K == GGML_TYPE_Q8_0) {
+         const int byte_start = sub_lane * int(sizeof(block_q8_0));
+         const int aligned8   = byte_start & ~7;
+         const int off2       = (byte_start - aligned8) >> 1;
+@@ -285,7 +305,7 @@ static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
+         }
+ #endif
+     }
+-    GGML_UNUSED(W);
++    GGML_UNUSED_VARS(W, Q_i32, Q_ds, Q_h2);
+     return 0.0f;
+ }
+ 
+@@ -320,8 +340,8 @@ static __global__ void flash_attn_ext_rdna2(
+     GGML_UNUSED_VARS(KV_rows_ptr, ne00, ne03, ne10, ne13, ne31, bias);
+ 
+     static_assert(D == 64 || D == 128 || D == 256, "fattn-rdna2 requires D in {64, 128, 256}");
+-    static_assert(type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1, "unsupported type_K");
+-    static_assert(type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1, "unsupported type_V");
++    static_assert(type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1, "unsupported type_K");
++    static_assert(type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1, "unsupported type_V");
+     static_assert(ncols1 >= 1 && ncols1 <= 4, "bad ncols1");
+     static_assert(ncols2 == 1 || ncols2 == 2 || ncols2 == 4 || ncols2 == 6, "bad ncols2");
+ 
+@@ -372,8 +392,10 @@ static __global__ void flash_attn_ext_rdna2(
+ 
+     __shared__ __align__(16) char KV_smem[kv_smem_bytes];
+ 
+-    int    Q_i32[cpw][8];
+-    float2 Q_ds [cpw];
++    constexpr bool k_is_f16 = type_K == GGML_TYPE_F16;
++    int    Q_i32[k_is_f16 ? 1 : cpw][k_is_f16 ? 1 : 8];
++    float2 Q_ds [k_is_f16 ? 1 : cpw];
++    half2  Q_h2 [k_is_f16 ? cpw : 1][k_is_f16 ? 16 : 1];
+ 
+     constexpr int v_chunks      = D == 256 ? 2 : 1;
+     constexpr int elems_chunk   = D == 64 ? 2 : 4;
+@@ -396,8 +418,30 @@ static __global__ void flash_attn_ext_rdna2(
+ 
+     ggml_cuda_pdl_sync();
+ 
+-    // Quantize warp's Q columns into Q8_1 registers (each lane holds block ib = sub_lane).
+-    {
++    // Quantize warp's Q columns into Q8_1 registers (or scaled half2 registers for F16 K).
++    if constexpr (k_is_f16) {
++#pragma unroll
++        for (int jc0 = 0; jc0 < cpw; ++jc0) {
++            const int jc      = int(threadIdx.y) * cpw + jc0;
++            const int j_jc    = jc / ncols2;
++            const int c_jc    = jc % ncols2;
++            const bool q_valid = (ncols1 == 1) || (col_Q_0 + j_jc < int(ne01.z));
++
++            if (!q_valid) {
++#pragma unroll
++                for (int q = 0; q < 16; ++q) {
++                    Q_h2[jc0][q] = make_half2(0.0f, 0.0f);
++                }
++            } else {
++                const float2 * Q_col = Q_f2 + int64_t(c_jc) * s02 + int64_t(col_Q_0 + j_jc) * s01 + sub_lane * 16;
++#pragma unroll
++                for (int q = 0; q < 16; ++q) {
++                    const float2 qf = Q_col[q];
++                    Q_h2[jc0][q] = make_half2(qf.x * scale, qf.y * scale);
++                }
++            }
++        }
++    } else {
+         int    * tmp_q_i32 = (int    *) (KV_smem + int(threadIdx.y) * q_smem_stride);
+         float2 * tmp_q_ds  = (float2 *) (tmp_q_i32 + q_q8_words_pad);
+ 
+@@ -446,8 +490,8 @@ static __global__ void flash_attn_ext_rdna2(
+                 ggml_cuda_syncwarp();
+             }
+         }
++        __syncthreads();
+     }
+-    __syncthreads();
+ 
+     const int k_VKQ_max  = KV_max ? KV_max[sequence * int(gridDim.x) + int(blockIdx.x)] : ne11;
+     const int k_align    = ggml_cuda_fattn_rdna2_align_mode(K_c, s11);
+@@ -497,7 +541,7 @@ static __global__ void flash_attn_ext_rdna2(
+             const char * K_row = K_smem_ptr + r_safe * K_stride_smem;
+ 
+             float terms[cpw];
+-            ggml_cuda_fattn_rdna2_block_qkt<type_K, W, cpw>(K_row, sub_lane, Q_i32, Q_ds, terms);
++            ggml_cuda_fattn_rdna2_block_qkt<type_K, W, cpw>(K_row, sub_lane, Q_i32, Q_ds, Q_h2, terms);
+ 
+ #pragma unroll
+             for (int jc0 = 0; jc0 < cpw; ++jc0) {
+@@ -575,7 +619,7 @@ static __global__ void flash_attn_ext_rdna2(
+ #if defined(FAST_FP16_AVAILABLE)
+             if constexpr (use_half2_vkq) {
+                 constexpr dequantize_V_t dequantize_V_h = get_dequantize_V<type_V, half, elems_chunk>();
+-                half2 v_reg[vkq_h2_elems];
++                __align__(8) half2 v_reg[vkq_h2_elems];
+                 if constexpr (pre_deq_v_smem) {
+                     const half2 * V_row_h2 = V_smem_h2 + r * V_deq_stride;
+ #pragma unroll
+@@ -753,8 +797,10 @@ template <int D, int ncols1, int ncols2, int nwarps, ggml_type type_K, ggml_type
+     bool use_half2_vkq = true, bool pre_deq_v_smem = false, bool split_kv_smem = false>
+ static void ggml_cuda_flash_attn_ext_rdna2_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float logit_softcap) {
+     constexpr size_t nbytes_shared = 0;
++    constexpr bool need_f16_K = type_K == GGML_TYPE_F16;
++    constexpr bool need_f16_V = type_V == GGML_TYPE_F16;
+     fattn_kernel_t fattn_kernel = logit_softcap == 0.0f
+         ? flash_attn_ext_rdna2<D, ncols1, ncols2, nwarps, type_K, type_V, false, use_half2_vkq, pre_deq_v_smem, split_kv_smem>
+         : flash_attn_ext_rdna2<D, ncols1, ncols2, nwarps, type_K, type_V, true,  use_half2_vkq, pre_deq_v_smem, split_kv_smem>;
+-    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, WARP_SIZE, false, false, false, false);
++    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, WARP_SIZE, need_f16_K, need_f16_V, false, false);
+ }
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index 865c7de..a2d4b83 100644
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -611,8 +611,8 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
+     GGML_ASSERT(!dst->src[5] || (Q->ne[1] == 1 && logit_softcap == 0.0f));
+ 
+     if constexpr ((D == 64 || D == 128 || D == 256) &&
+-            (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) &&
+-            (type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1)) {
++            (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) &&
++            (type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1)) {
+         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+         if (GGML_CUDA_CC_IS_RDNA2(cc) && !dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
+             const ggml_tensor * K    = dst->src[1];
+@@ -621,7 +621,7 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
+             memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
+             const int gqa_ratio = Q->ne[2] / K->ne[2];
+             constexpr bool h2_vkq  = true;
+-            constexpr bool deq_v   = type_V != GGML_TYPE_Q8_0;
++            constexpr bool deq_v   = type_V != GGML_TYPE_Q8_0 && type_V != GGML_TYPE_F16;
+             constexpr bool split_s = false;
+ 
+             bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f &&
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index a47d886..2ba58fa 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -868,19 +868,23 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+ 
+     // If there are no tensor cores available, use the generic tile kernel:
+     if (can_use_vector_kernel) {
+-        if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
++        const bool rdna2_qkv_fa = GGML_CUDA_CC_IS_RDNA2(cc) &&
++            (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) &&
++            (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q4_1) &&
++            (V->type == GGML_TYPE_F16 || V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q4_1) &&
++            ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
++        if (rdna2_qkv_fa) {
++            if (Q->ne[1] <= 8) {
++                return BEST_FATTN_KERNEL_VEC;
++            }
++        } else if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+             if (Q->ne[1] == 1) {
+                 if (!gqa_opt_applies) {
+                     return BEST_FATTN_KERNEL_VEC;
+                 }
+             }
+         } else {
+-            const bool rdna2_qkv_fa = GGML_CUDA_CC_IS_RDNA2(cc) &&
+-                (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) &&
+-                (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q4_1) &&
+-                (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q4_1) &&
+-                ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+-            if (Q->ne[1] <= (rdna2_qkv_fa ? 8 : 2)) {
++            if (Q->ne[1] <= 2) {
+                 return BEST_FATTN_KERNEL_VEC;
+             }
+         }
+-- 
+2.56.1
+

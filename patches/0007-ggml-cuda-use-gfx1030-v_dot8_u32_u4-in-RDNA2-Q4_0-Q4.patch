@@ -1,0 +1,176 @@
+From 5c7deff98875bd1793473f127ee916e10b31c643 Mon Sep 17 00:00:00 2001
+From: Kenneth Perry <63813991+s1mply-parad0x1cal@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 09:33:08 -0500
+Subject: [PATCH 07/14] ggml-cuda: use gfx1030 v_dot8_u32_u4 in RDNA2 Q4_0/Q4_1
+ FlashAttention
+
+---
+ ggml/src/ggml-cuda/common.cuh      | 36 ++++++++++++++++
+ ggml/src/ggml-cuda/fattn-rdna2.cuh | 68 +++++++++++++++++++++++++++++-
+ 2 files changed, 102 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index e192f02..0db76f3 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -945,6 +945,42 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
+ #endif // defined(GGML_USE_HIP)
+ }
+ 
++#if defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4))
++#define GGML_HIP_DOT8_AVAILABLE 1
++#else
++#define GGML_HIP_DOT8_AVAILABLE 0
++#endif
++
++static __device__ __forceinline__ int ggml_cuda_sdot8(const int a, const int b, int c) {
++#if GGML_HIP_DOT8_AVAILABLE
++    return __builtin_amdgcn_sdot8(a, b, c, false);
++#else
++    GGML_UNUSED_VARS(a, b);
++    return c;
++#endif
++}
++
++static __device__ __forceinline__ uint32_t ggml_cuda_udot8(const uint32_t a, const uint32_t b, uint32_t c) {
++#if GGML_HIP_DOT8_AVAILABLE
++    return __builtin_amdgcn_udot8(a, b, c, false);
++#else
++    GGML_UNUSED_VARS(a, b);
++    return c;
++#endif
++}
++
++// Lossless 4-bit nibble-plane packing for pairs of int8_t words (y_lo, y_hi):
++// Transforms y in [-128, 127] to y_u = y + 128 in [0, 255] via XOR 0x80, then packs:
++//   yh[2i+0] = y_lo[i] >> 4,   yh[2i+1] = y_hi[i] >> 4
++//   yl[2i+0] = y_lo[i] & 0xF,  yl[2i+1] = y_hi[i] & 0xF
++static __device__ __forceinline__ void ggml_hip_pack_u8_pair_to_u4(
++        const uint32_t u0_s8, const uint32_t u1_s8, uint32_t & yh, uint32_t & yl) {
++    const uint32_t u0 = u0_s8 ^ 0x80808080u;
++    const uint32_t u1 = u1_s8 ^ 0x80808080u;
++    yh = ((u0 >> 4) & 0x0F0F0F0Fu) | (u1 & 0xF0F0F0F0u);
++    yl = (u0 & 0x0F0F0F0Fu) | ((u1 & 0x0F0F0F0Fu) << 4);
++}
++
+ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const float v, const float u) {
+     acc += v*u;
+ }
+diff --git a/ggml/src/ggml-cuda/fattn-rdna2.cuh b/ggml/src/ggml-cuda/fattn-rdna2.cuh
+index d241e25..8c3f688 100644
+--- a/ggml/src/ggml-cuda/fattn-rdna2.cuh
++++ b/ggml/src/ggml-cuda/fattn-rdna2.cuh
+@@ -3,6 +3,10 @@
+ #include "common.cuh"
+ #include "fattn-common.cuh"
+ 
++#ifndef GGML_RDNA2_FA_DOT8
++#define GGML_RDNA2_FA_DOT8 1
++#endif
++
+ template <ggml_type type>
+ static constexpr __device__ __host__ int ggml_cuda_fattn_rdna2_row_bytes(const int D) {
+     if constexpr (type == GGML_TYPE_Q8_0) {
+@@ -192,6 +196,27 @@ static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
+             }
+         }
+ 
++#if GGML_HIP_DOT8_AVAILABLE && GGML_RDNA2_FA_DOT8
++        uint32_t sw = 0;
++#pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            sw = ggml_cuda_udot8(q_packed[q], 0x11111111u, sw);
++        }
++        const int sw128 = int(sw << 7);
++
++#pragma unroll
++        for (int jc0 = 0; jc0 < cpw; ++jc0) {
++            uint32_t uhi = 0;
++            uint32_t ulo = 0;
++#pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                uhi = ggml_cuda_udot8(q_packed[q], uint32_t(Q_i32[jc0][q + 0]), uhi);
++                ulo = ggml_cuda_udot8(q_packed[q], uint32_t(Q_i32[jc0][q + 4]), ulo);
++            }
++            const int sumi = int((uhi << 4) + ulo) - sw128;
++            out_terms[jc0] = kd * (Q_ds[jc0].x * float(sumi) - 8.0f * Q_ds[jc0].y);
++        }
++#else
+ #pragma unroll
+         for (int jc0 = 0; jc0 < cpw; ++jc0) {
+             int sumi = 0;
+@@ -204,6 +229,7 @@ static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
+             }
+             out_terms[jc0] = kd * (Q_ds[jc0].x * float(sumi) - 8.0f * Q_ds[jc0].y);
+         }
++#endif
+     } else if constexpr (type_K == GGML_TYPE_Q4_1) {
+         const int byte_start = sub_lane * int(sizeof(block_q4_1));
+         const int aligned8   = byte_start & ~7;
+@@ -222,6 +248,28 @@ static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
+         const half2 dm_h2 = *((const half2 *) &dm_u32);
+         const float2 kdm = __half22float2(dm_h2);
+ 
++#if GGML_HIP_DOT8_AVAILABLE && GGML_RDNA2_FA_DOT8
++        uint32_t sw = 0;
++#pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            sw = ggml_cuda_udot8(w[w_idx + 1 + q], 0x11111111u, sw);
++        }
++        const int sw128 = int(sw << 7);
++
++#pragma unroll
++        for (int jc0 = 0; jc0 < cpw; ++jc0) {
++            uint32_t uhi = 0;
++            uint32_t ulo = 0;
++#pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                const uint32_t pq = w[w_idx + 1 + q];
++                uhi = ggml_cuda_udot8(pq, uint32_t(Q_i32[jc0][q + 0]), uhi);
++                ulo = ggml_cuda_udot8(pq, uint32_t(Q_i32[jc0][q + 4]), ulo);
++            }
++            const int sumi = int((uhi << 4) + ulo) - sw128;
++            out_terms[jc0] = kdm.x * (Q_ds[jc0].x * float(sumi)) + kdm.y * Q_ds[jc0].y;
++        }
++#else
+ #pragma unroll
+         for (int jc0 = 0; jc0 < cpw; ++jc0) {
+             int sumi = 0;
+@@ -235,6 +283,7 @@ static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
+             }
+             out_terms[jc0] = kdm.x * (Q_ds[jc0].x * float(sumi)) + kdm.y * Q_ds[jc0].y;
+         }
++#endif
+     }
+     GGML_UNUSED(W);
+     return 0.0f;
+@@ -375,9 +424,24 @@ static __global__ void flash_attn_ext_rdna2(
+                 }
+                 ggml_cuda_syncwarp();
+                 Q_ds[jc0] = tmp_q_ds[sub_lane];
++#if GGML_HIP_DOT8_AVAILABLE && GGML_RDNA2_FA_DOT8
++                if constexpr (type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) {
+ #pragma unroll
+-                for (int q = 0; q < 8; ++q) {
+-                    Q_i32[jc0][q] = tmp_q_i32[sub_lane * 8 + q];
++                    for (int q = 0; q < 4; ++q) {
++                        const uint32_t u0 = uint32_t(tmp_q_i32[sub_lane * 8 + q + 0]);
++                        const uint32_t u1 = uint32_t(tmp_q_i32[sub_lane * 8 + q + 4]);
++                        uint32_t yh, yl;
++                        ggml_hip_pack_u8_pair_to_u4(u0, u1, yh, yl);
++                        Q_i32[jc0][q + 0] = int(yh);
++                        Q_i32[jc0][q + 4] = int(yl);
++                    }
++                } else
++#endif
++                {
++#pragma unroll
++                    for (int q = 0; q < 8; ++q) {
++                        Q_i32[jc0][q] = tmp_q_i32[sub_lane * 8 + q];
++                    }
+                 }
+                 ggml_cuda_syncwarp();
+             }
+-- 
+2.56.1
+
