@@ -27,6 +27,11 @@ MAX_JUNCTION_C="${MAX_JUNCTION_C:-85}"
 LLAMA_SWAP_URL="${LLAMA_SWAP_URL:-}"
 ALLOW_SWAP_UNLOAD="${ALLOW_SWAP_UNLOAD:-0}"
 RUN_MTP="${RUN_MTP:-auto}"
+SERVER_WARMUP="${SERVER_WARMUP:-0}"
+case "$SERVER_WARMUP" in
+    0|1) ;;
+    *) echo "ERROR: SERVER_WARMUP must be 0 or 1." >&2; exit 1 ;;
+esac
 
 detect_amd_drm_card() {
     local dev
@@ -308,7 +313,7 @@ run_server_mtp() {
         exit 1
     fi
 
-    python3 - "$PORT" "$out_json" "$MODE" <<'PYEOF'
+    python3 - "$PORT" "$out_json" "$MODE" "$SERVER_WARMUP" <<'PYEOF'
 import json
 import sys
 import time
@@ -317,6 +322,7 @@ import urllib.request
 port = int(sys.argv[1])
 out_path = sys.argv[2]
 mode = sys.argv[3]
+server_warmup = sys.argv[4] == "1"
 url = f"http://127.0.0.1:{port}/v1/chat/completions"
 
 def call_srv(messages, temp=0.0, max_tokens=256, seed=42):
@@ -351,8 +357,9 @@ short_prompt = (
     "of register pressure, Wave32 occupancy, and LDS bank conflicts."
 )
 
-# Warmup
-_ = call_srv([{"role": "user", "content": "Say ok."}], temp=0.0, max_tokens=16, seed=42)
+# Keep short_greedy as the first completion by default, even in full mode.
+if server_warmup:
+    _ = call_srv([{"role": "user", "content": "Say ok."}], temp=0.0, max_tokens=16, seed=42)
 
 results = []
 results.append(("short_greedy", call_srv([{"role": "user", "content": short_prompt}], temp=0.0, max_tokens=256, seed=42)))
