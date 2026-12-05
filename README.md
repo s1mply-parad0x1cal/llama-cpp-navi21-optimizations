@@ -123,7 +123,9 @@ HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES="" \
 ./scripts/parse_results.py baseline gfx1030
 ```
 
-Optional environment overrides for `scripts/bench_ab.sh`: `HIP_DEV=0`, `VK_DEV=0`, `DEVICE_NAME=ROCm0`, `THREADS=8`, `PORT=18299`, `REPS=3`, `MODEL_DIR=~/ai_models`, `DRM_CARD=/sys/class/drm/card*/device`, `MAX_IDLE_VRAM_MIB=3584`, `MAX_JUNCTION_C=85`, `RUN_MTP=auto|0|1`, `LLAMA_SWAP_URL=http://127.0.0.1:<port>`, `ALLOW_SWAP_UNLOAD=0|1`, `OUT_DIR=...`.
+Optional environment overrides for `scripts/bench_ab.sh`: `HIP_DEV=0`, `VK_DEV=0`, `DEVICE_NAME=ROCm0`, `THREADS=8`, `PORT=18299`, `REPS=3`, `MODEL_DIR=~/ai_models`, `DRM_CARD=/sys/class/drm/card*/device`, `MAX_IDLE_VRAM_MIB=3584`, `MAX_JUNCTION_C=85`, `RUN_MTP=auto|0|1`, `SERVER_WARMUP=0|1`, `LLAMA_SWAP_URL=http://127.0.0.1:<port>`, `ALLOW_SWAP_UNLOAD=0|1`, `OUT_DIR=...`.
+
+With the default `SERVER_WARMUP=0`, `short_greedy` is the first completion after each server launch in both `quick` and `full`. Set `SERVER_WARMUP=1` on both builds to send a preliminary `Say ok.` completion for a warmed-runtime comparison. Prompt caching stays disabled in either mode.
 
 `scripts/bench_ab.sh` is **read-only and fail-closed by default**: when `LLAMA_SWAP_URL` is set, it runs a read-only `GET /running` check and aborts if the router is unreachable or any model is active (`ALLOW_SWAP_UNLOAD=0`), alongside `amd-smi` process and sysfs VRAM/thermal guards. Only set `ALLOW_SWAP_UNLOAD=1` if you explicitly want the harness to evict loaded router models before benchmarking.
 
