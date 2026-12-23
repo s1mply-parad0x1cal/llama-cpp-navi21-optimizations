@@ -1,22 +1,22 @@
-From 5a19b2430d10ca6b43e567bd7c5a676a179a3656 Mon Sep 17 00:00:00 2001
+From 3f43b569434a400f3259e63642d3ba18fd823559 Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <63813991+s1mply-parad0x1cal@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 19:54:15 -0500
-Subject: [PATCH 02/14] ggml-cuda: use native RDNA Wave32 DPP,
- v_permlanex16_b32, and v_pk_max_f16
+Date: Wed, 23 Dec 2026 14:07:44 -0500
+Subject: [PATCH 2/8] ggml-cuda: use native RDNA Wave32 DPP, v_permlanex16_b32,
+ and v_pk_max_f16
 
 ---
- ggml/src/ggml-cuda/common.cuh     | 105 ++++++++++++++++++++++++++++--
- ggml/src/ggml-cuda/fattn-tile.cuh |   6 +-
- ggml/src/ggml-cuda/fattn-vec.cuh  |   5 +-
- ggml/src/ggml-cuda/vendors/hip.h  |  37 ++++++++---
- 4 files changed, 132 insertions(+), 21 deletions(-)
+ ggml/src/ggml-cuda/common-reduce.cuh | 105 +++++++++++++++++++++++++--
+ ggml/src/ggml-cuda/fattn-tile.cuh    |   6 +-
+ ggml/src/ggml-cuda/fattn-vec.cuh     |   5 +-
+ ggml/src/ggml-cuda/vendors/hip.h     |  39 +++++++---
+ 4 files changed, 133 insertions(+), 22 deletions(-)
 
-diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 08b0d07..8fc5477 100644
---- a/ggml/src/ggml-cuda/common.cuh
-+++ b/ggml/src/ggml-cuda/common.cuh
-@@ -525,7 +525,7 @@ struct ggml_cuda_unroll<1> {
- };
+diff --git a/ggml/src/ggml-cuda/common-reduce.cuh b/ggml/src/ggml-cuda/common-reduce.cuh
+index 4e35ec4a3..7486f3727 100644
+--- a/ggml/src/ggml-cuda/common-reduce.cuh
++++ b/ggml/src/ggml-cuda/common-reduce.cuh
+@@ -42,7 +42,7 @@ static __device__ __forceinline__ int ggml_cuda_any(int predicate, ggml_cuda_thr
+ }
  
  // If only_lane0_is_used is set to true, then the performance can be better but only lane 0 is guaranteed to have the correct result.
 -template<typename T, int width, bool only_lane0_is_used = false>
@@ -24,7 +24,7 @@ index 08b0d07..8fc5477 100644
  static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
  #if defined(GGML_USE_HIP)
      if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
-@@ -550,6 +550,11 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
+@@ -67,6 +67,11 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
              }
          }
          if constexpr (width == 32) {
@@ -36,8 +36,8 @@ index 08b0d07..8fc5477 100644
              return x + ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
          }
          return x;
-@@ -573,9 +578,9 @@ static __device__ __forceinline__ int warp_reduce_sum(int x) {
- #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+@@ -91,9 +96,9 @@ static __device__ __forceinline__ int warp_reduce_sum(int x) {
+     return warp_reduce_sum_impl<int, width, only_lane0_is_used>(x);
  }
  
 -template<int width = WARP_SIZE, bool only_lane0_is_used = false>
@@ -48,22 +48,22 @@ index 08b0d07..8fc5477 100644
  }
  
  template<int width = WARP_SIZE, bool only_lane0_is_used = false>
-@@ -588,6 +593,29 @@ static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
+@@ -106,6 +111,29 @@ static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
  template<int width = WARP_SIZE>
  static __device__ __forceinline__ half2 warp_reduce_sum(half2 a) {
  #ifdef FP16_AVAILABLE
 +#if defined(GGML_USE_HIP)
 +    if constexpr (width <= 32 && width <= ggml_cuda_get_physical_warp_size()) {
 +        static_assert(width >= 2 && width <= 32 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 32");
-+        a = __hadd2(a, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032, true>(a));
++        a = __hadd2(a, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032, 0xf, true, true>(a));
 +        if constexpr (width >= 4) {
-+            a = __hadd2(a, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301, true>(a));
++            a = __hadd2(a, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301, 0xf, true, true>(a));
 +        }
 +        if constexpr (width >= 8) {
-+            a = __hadd2(a, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR, true>(a));
++            a = __hadd2(a, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR, 0xf, true, true>(a));
 +        }
 +        if constexpr (width >= 16) {
-+            a = __hadd2(a, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8, true>(a));
++            a = __hadd2(a, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8, 0xf, true, true>(a));
 +        }
 +        if constexpr (width == 32) {
 +#if defined(RDNA)
@@ -78,7 +78,7 @@ index 08b0d07..8fc5477 100644
  #pragma unroll
      for (int offset = width/2; offset > 0; offset >>= 1) {
          a = __hadd2(a, ggml_cuda_shfl_xor(a, offset, width));
-@@ -626,10 +654,43 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
+@@ -144,10 +172,43 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
      }
  }
  
@@ -90,22 +90,22 @@ index 08b0d07..8fc5477 100644
 +                  (width == 1 || (width >= 2 && (width & (width - 1)) == 0))) {
 +        static_assert(start_offset >= 1 && (start_offset & (start_offset - 1)) == 0, "start_offset must be a power of two");
 +        if constexpr (width >= 2 && start_offset <= 1) {
-+            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032, false>(x));
++            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032, 0xf, true, false>(x));
 +        }
 +        if constexpr (width >= 4 && start_offset <= 2) {
-+            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301, false>(x));
++            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301, 0xf, true, false>(x));
 +        }
 +        if constexpr (width >= 8 && start_offset <= 4) {
-+            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR, false>(x));
++            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR, 0xf, true, false>(x));
 +        }
 +        if constexpr (width >= 16 && start_offset <= 8) {
-+            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8, false>(x));
++            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8, 0xf, true, false>(x));
 +        }
 +        if constexpr (width == 64 && start_offset <= 32) {
 +            if constexpr (start_offset <= 16) {
-+                x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15, false>(x));
++                x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15, 0xf, true, false>(x));
 +            }
-+            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31, false>(x));
++            x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31, 0xf, true, false>(x));
 +            return ggml_cuda_shfl(x, 63, 64);
 +        }
 +        if constexpr (width == 32 && start_offset <= 16) {
@@ -124,7 +124,7 @@ index 08b0d07..8fc5477 100644
          x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, width));
      }
      return x;
-@@ -781,7 +842,13 @@ static __device__ __forceinline__ half ggml_cuda_hmax(const half a, const half b
+@@ -326,7 +387,13 @@ static __device__ __forceinline__ half ggml_cuda_hmax(const half a, const half b
  
  static __device__ __forceinline__ half2 ggml_cuda_hmax2(const half2 a, const half2 b) {
  #if defined(GGML_USE_HIP)
@@ -138,7 +138,7 @@ index 08b0d07..8fc5477 100644
  #elif CUDART_VERSION >= CUDART_HMAX
      return __hmax2(a, b);
  #else
-@@ -794,11 +861,39 @@ static __device__ __forceinline__ half2 ggml_cuda_hmax2(const half2 a, const hal
+@@ -339,11 +406,39 @@ static __device__ __forceinline__ half2 ggml_cuda_hmax2(const half2 a, const hal
  
  template<int width = WARP_SIZE>
  static __device__ __forceinline__ half2 warp_reduce_max(half2 x) {
@@ -146,15 +146,15 @@ index 08b0d07..8fc5477 100644
 +#if defined(GGML_USE_HIP)
 +    if constexpr (width <= 32 && width <= ggml_cuda_get_physical_warp_size()) {
 +        static_assert(width >= 2 && width <= 32 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 32");
-+        x = ggml_cuda_hmax2(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032, false>(x));
++        x = ggml_cuda_hmax2(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032, 0xf, true, false>(x));
 +        if constexpr (width >= 4) {
-+            x = ggml_cuda_hmax2(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301, false>(x));
++            x = ggml_cuda_hmax2(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301, 0xf, true, false>(x));
 +        }
 +        if constexpr (width >= 8) {
-+            x = ggml_cuda_hmax2(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR, false>(x));
++            x = ggml_cuda_hmax2(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR, 0xf, true, false>(x));
 +        }
 +        if constexpr (width >= 16) {
-+            x = ggml_cuda_hmax2(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8, false>(x));
++            x = ggml_cuda_hmax2(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8, 0xf, true, false>(x));
 +        }
 +        if constexpr (width == 32) {
 +#if defined(RDNA)
@@ -179,10 +179,10 @@ index 08b0d07..8fc5477 100644
  
  #if (defined(CUDART_VERSION) && CUDART_VERSION < CUDART_HMASK) || defined(GGML_USE_HIP) || \
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
-index 83eb95e..f384f93 100644
+index 4358ddc37..510ff9828 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile.cuh
-@@ -557,7 +557,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -624,7 +624,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
              }
          }
  
@@ -191,7 +191,7 @@ index 83eb95e..f384f93 100644
      }
  
      if constexpr (np == 1) {
-@@ -570,7 +570,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -637,7 +637,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
          }
          __syncthreads();
          KQ_max_new[0] = KQ_max_new_shared[(threadIdx.y & ~(np-1)) + threadIdx.x % np];
@@ -200,7 +200,7 @@ index 83eb95e..f384f93 100644
      }
  
      // Calculate KQ softmax, write to shared KQ buffer, re-scale VKQ accumulators:
-@@ -922,7 +922,7 @@ static __global__ void flash_attn_tile(
+@@ -1012,7 +1012,7 @@ static __global__ void flash_attn_tile(
  
  #pragma unroll
      for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -210,10 +210,10 @@ index 83eb95e..f384f93 100644
  
      if constexpr (np > 1) {
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
-index 0ea46cc..61b4ad9 100644
+index e39c625e4..ff6671158 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
-@@ -327,10 +327,7 @@ static __global__ void flash_attn_ext_vec(
+@@ -331,10 +331,7 @@ static __global__ void flash_attn_ext_vec(
                  KQ_reg[j] += slope*m;
                  KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
              }
@@ -226,24 +226,26 @@ index 0ea46cc..61b4ad9 100644
              KQ_max[j] = KQ_max_new[j];
  
 diff --git a/ggml/src/ggml-cuda/vendors/hip.h b/ggml/src/ggml-cuda/vendors/hip.h
-index e4382db..04975d7 100644
+index da36b4bc7..efb8cb455 100644
 --- a/ggml/src/ggml-cuda/vendors/hip.h
 +++ b/ggml/src/ggml-cuda/vendors/hip.h
-@@ -346,20 +346,39 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
- // DS swizzle mask codes.
+@@ -352,21 +352,40 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
  #define GGML_HIP_SWIZZLE_SWAP16      0x401F // XOR16 within each 32-lane group
  
--template <int dpp_ctrl, typename T>
-+template <int dpp_ctrl, bool bound_ctrl = true, typename T>
+ // Lanes excluded from the DPP operation (row_mask, out-of-bounds) receive a fallback value: x, or 0 when mask_fallback_is_x is false.
+-template <int dpp_ctrl, int row_mask = 0xf, bool mask_fallback_is_x = true, typename T>
++template <int dpp_ctrl, int row_mask = 0xf, bool mask_fallback_is_x = true, bool bound_ctrl = true, typename T>
  static __device__ __forceinline__ T ggml_hip_dpp_update(T x) {
      static_assert(sizeof(T) == 4, "DPP updates require 32-bit values");
 -    union { T t; int i; } value;
 -    value.t = x;
--    value.i = __builtin_amdgcn_update_dpp(value.i, value.i, dpp_ctrl, 0xf, 0xf, true);
+-    const int fallback = mask_fallback_is_x ? value.i : 0;
+-    value.i = __builtin_amdgcn_update_dpp(fallback, value.i, dpp_ctrl, row_mask, 0xf, true);
 -    return value.t;
 +    int i;
 +    __builtin_memcpy(&i, &x, sizeof(i));
-+    i = __builtin_amdgcn_update_dpp(i, i, dpp_ctrl, 0xf, 0xf, bound_ctrl);
++    const int fallback = mask_fallback_is_x ? i : 0;
++    i = __builtin_amdgcn_update_dpp(fallback, i, dpp_ctrl, row_mask, 0xf, bound_ctrl);
 +    T out;
 +    __builtin_memcpy(&out, &i, sizeof(out));
 +    return out;

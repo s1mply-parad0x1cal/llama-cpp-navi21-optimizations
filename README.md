@@ -1,8 +1,10 @@
 # AMD RDNA 2 (`gfx1030` / Navi 21) ROCm/HIP Optimizations for `llama.cpp`
 
-Targeted `ggml-cuda` (ROCm/HIP) kernel and graph-fusion optimizations for AMD **RDNA 2 (`gfx1030` / Navi 21)** GPUs (tested on Radeon RX 6900 XT `16 GiB` GDDR6 @ `512 GB/s`, `80` CUs / `40` WGPs, `128 MB` Infinity Cache, `ROCm 7.2`, `llama.cpp` `ee46715` / `b12927`), delivering **`+12.5%..+52.5%`** isolated `llama-bench` speculative-verification throughput (`pp=2..8 @ d=8192/16384`), **`+10.1%..+34.7%`** short-prompt `pp=16..64` gains (`+34%` vs Phase 4), **`+5.0%..+12.2%`** single-token `tg128` decode uplift (closing upstream HIP's `-6%..-14%` deficit to match or beat Mesa RADV Vulkan across `q4_0` KV decode while holding `1.34x..2.28x` over RADV on `pp=2..8`), and **`+6.3%..+22.2%`** speedup on direct `F16/F16` KV FlashAttention, with **zero scratch and zero register spills (`0/11` target kernel families)** across all `13` `rocprofv3` hardware traces (`Scratch_Size == 0`). In single-request `llama-server` `draft-mtp` tests, post-prefill generation speed reached up to **`+30.2%` `tg tok/s`** (**`1.290x`** full-request wall speedup on `Qwen3.5-27B-MTP` `UD-IQ3_XXS`), while cutting `Quantize Q8_1` dispatches by `-73.7%` and AQL dispatch gaps by `-34.6%`.
+Targeted `ggml-cuda` (ROCm/HIP) kernel optimizations for AMD **RDNA 2 (`gfx1030` / Navi 21)** GPUs (tested on Radeon RX 6900 XT `16 GiB` GDDR6 @ `512 GB/s`, `80` CUs / `40` WGPs, `128 MB` Infinity Cache, `ROCm 7.2`), forward-ported and re-tuned onto current upstream `llama.cpp` **`b13665` (`868803eb5`) -> `8e0a273e3`** (historical `ee46715` / `b12927` Phase 5 datasets also preserved). On `b13665`, the 8-commit stack delivers up to **`+35.5%`** short-prompt `pp32` / **`+32.0%`** `pp8@d4k` MoE & dense gains (`gpt-oss-20b-MXFP4`, `LFM2.5-24B-A2B`, `MiniCPM5-15B-A2.5B`, `Mellum2.1-12B-A2.5B`, `Qwen3-8B`), **`+1.3%..+2.6%`** single-token `tg128` decode uplift on `Q8_0` / `MXFP4`, and **`+25.1%..+37.2%`** `Gated-DeltaNet` decode speedup (`+7.8%..+12.7%` low-head prefill) with **zero non-Wave32 kernels and zero spills/scratch across all target kernel families** (`10,304` kernels audited across `163` HSACOs; **`25,551 / 25,551`** `test-backend-ops` pass on `ROCm0`; `Mean KLD = 0.000000` with `100.000%` top-p parity on `f16` KV).
 
-All changes are confined strictly to `ggml/src/ggml-cuda/` (`28` files, `+4,264 / -485` lines) and gated to AMD RDNA 2 (`defined(RDNA2)` / `GGML_CUDA_CC_IS_RDNA2(cc)`), leaving RDNA 3/4, NVIDIA CUDA, Vulkan, and CPU backends untouched.
+All changes are confined strictly to `ggml/src/ggml-cuda/` (`8` commits, `18` files, `+2,143 / -324` lines on `868803eb5`) and gated to AMD RDNA 2 (`defined(RDNA2)` / `GGML_CUDA_CC_IS_RDNA2(cc)`), leaving RDNA 3/4, NVIDIA CUDA (validated in unified `CUDA sm_61 + Vulkan + CPU` builds), Vulkan, and CPU backends untouched.
+
+> **Which patches to apply:** Use the current **`b13665` (`8e0a273` on `868803eb5`)** patches in [`patches/`](./patches/) — either the 8-commit `git am` series (`0001-*.patch`..`0008-*.patch`) **or** the single combined diff (`combined-gfx1030-868803e-to-8e0a273.patch`), **not both**. Superseded `ee46715` patches (including `Qwen3.5` GDN/SSM_CONV fusions and `Q8_1` scratch epilogues now upstreamed in `b13665`) have been removed. See [`benchmarks/b13665_rebase_868803eb.md`](./benchmarks/b13665_rebase_868803eb.md) for the current `b13665` dataset and [`benchmarks/phase5_comparison.md`](./benchmarks/phase5_comparison.md) for historical `ee46715` results.
 
 ---
 
@@ -17,12 +19,29 @@ All changes are confined strictly to `ggml/src/ggml-cuda/` (`28` files, `+4,264 
 
 ---
 
-## Headline Results (`Qwen3.5-9B-MTP` & `27B-MTP` on RX 6900 XT `16 GiB`)
+## Headline Results (RX 6900 XT `16 GiB`)
+
+### 0. Current `b13665` (`868803eb5` -> `8e0a273e3`, 6-Model Suite + `GATED_DELTA_NET`)
+
+Matched `llama-bench` (`-ngl 99 -fa 1 -r 3`) and `test-backend-ops perf` (`ROCm0`) vs clean upstream `b13665` (`868803eb5`). Full 44-row dataset, Gate A spill audit, and upstream reconciliation in [`benchmarks/b13665_rebase_868803eb.md`](./benchmarks/b13665_rebase_868803eb.md):
+
+| Model / KV | Key Workloads | Base `b13665` (t/s) | Opt `8e0a273` (t/s) | Delta |
+|---|---|---:|---:|---:|
+| `gpt-oss-20b-MXFP4` (`q8_0`) | `pp32` / `tg128` | `726.09` / `129.72` | `983.51` / `131.49` | **`+35.5%`** / **`+1.4%`** |
+| `LFM2.5-24B-A2B-Q4_K_M` (`q8_0`) | `pp32` / `pp8@d4k` / `pp512` | `749.63` / `347.58` / `4208.87` | `1010.27` / `458.90` / `4192.11` | **`+34.8%`** / **`+32.0%`** / `-0.4%` |
+| `MiniCPM5-15B-A2.5B-Q4_K_M` (`q8_0`) | `pp32` / `pp512` / `tg128` | `738.74` / `3661.22` / `141.41` | `914.71` / `3659.02` / `140.28` | **`+23.8%`** / `-0.1%` / `-0.8%` |
+| `Mellum2.1-12B-A2.5B-Q6_K` (`q8_0`) | `pp32` / `pp8@d4k` / `pp512` / `tg128` | `850.19` / `445.66` / `3325.44` / `133.36` | `1051.00` / `481.35` / `3334.03` / `133.44` | **`+23.6%`** / **`+8.0%`** / `+0.3%` / `+0.1%` |
+| `Qwen3-8B-Q8_0` (`f16`) | `pp16` / `pp32` / `tg128` / `tg128@d8k` | `494.26` / `908.78` / `52.94` / `45.45` | `594.44` / `969.52` / `54.07` / `46.63` | **`+20.3%`** / **`+6.7%`** / **`+2.1%`** / **`+2.6%`** |
+| `Qwen3-8B-Q8_0` (`q8_0` / `q4_0`) | `pp32` / `tg128` / `tg128@d8k` | `867.5` / `51.4` / `47.4–48.2` | `949.0` / `52.4` / `48.3–48.9` | **`+8.9%..+9.4%`** / **`+1.7%..+1.9%`** / **`+1.3%..+2.0%`** |
+| `Gemma-4-12B-Q6_K_XL` (`q8_0`) | `pp32` / `pp8@d4k` / `tg128@d4k` | `545.03` / `214.28` / `36.35` | `559.55` / `214.84` / `36.27` | **`+2.7%`** / `+0.3%` / `-0.2%` |
+| `GATED_DELTA_NET` (`perf`, `S_v=128`) | `n_tok=1` (`H=16,32`) / `n_tok=2` / `H=4` prefill | `6.4–10.9 us` / `9.1 us` / `19–2622 us` | `4.7–8.7 us` / `7.6 us` / `17–2396 us` | **`+25.1%..+37.2%`** / **`+19.8%`** / **`+7.8%..+12.7%`** |
+
+### 1. Historical `ee46715` (`b12927` -> `4e7c7f2`) `Qwen3.5-9B-MTP` & `27B-MTP` Dataset
 
 Baseline: upstream `llama.cpp` `ee46715` (`Release`, `-DGGML_HIP=ON -DGPU_TARGETS=gfx1030 -DGGML_ROCM_NO_VMM=ON`) plus frozen Mesa RADV (`Vulkan0`, `ee46715`) reference.
-Patched: `ee46715` + [`patches/0001..0014`](./patches/) (`4e7c7f2`). Full 72-row, short-prompt, `F16` KV, `rocprofv3`, and VRAM datasets in [`benchmarks/phase5_comparison.md`](./benchmarks/phase5_comparison.md) and [`benchmarks/RESULTS_LEDGER.md`](./benchmarks/RESULTS_LEDGER.md).
+Full 72-row, short-prompt, `F16` KV, `rocprofv3`, and VRAM datasets preserved in [`benchmarks/phase5_comparison.md`](./benchmarks/phase5_comparison.md) and [`benchmarks/RESULTS_LEDGER.md`](./benchmarks/RESULTS_LEDGER.md).
 
-### 1. Isolated Kernel & Verification Step Throughput (`llama-bench`, `r=3`, `-fa 1`)
+#### 1a. Isolated Kernel & Verification Step Throughput (`llama-bench`, `r=3`, `-fa 1`)
 
 Values shown as `Stock P0 HIP -> Patched P5 HIP (P5 vs P0 HIP | P5 HIP vs Mesa RADV)`:
 
@@ -65,13 +84,18 @@ Selected single-request server timings contrasting post-prefill generation (`tg 
 
 ---
 
-## What Changed (14 Atomic Patches Across 5 Phases)
+## What Changed (8 Atomic Patches on `b13665` / `868803eb5`)
 
-1. **`patches/0001..0002` (`Phase 1` — `MMVQ_PARAMETERS_RDNA2` & Wave32 DPP):** Separates RDNA2 (`nwarps=2/4`, `rpb=2`) from RDNA3.5, enables `should_halve_iters`, and lowers reductions to native `update_dpp`, `v_permlanex16_b32`, and `v_pk_max_f16`.
-2. **`patches/0003..0004` (`Phase 2` — Zero-Scratch FA & `flash_attn_ext_rdna2`):** Eliminates all `273` FlashAttention spill/scratch kernels and introduces Wave32 `flash_attn_ext_rdna2` (`D in {64, 128, 256}`, `B = 1..8`, `Q8_0`/`Q4_0`/`Q4_1` KV) with zero FP16 KV staging buffers (`KV Dequant Stage`: `400 -> 32` dispatches on `9b_mtp2_server`).
-3. **`patches/0005..0006` (`Phase 3` — Bit-Parallel IQ, `Q8_1` Cache & Zero-Spill MMQ):** Adds `v_xad_u32`+`v_perm_b32` IQ sign negation, `B >= 2` LDS IQ LUTs, context `q8_1_cache_*` reuse, `B=1` `Gate+Up` IQ activation hoisting, and eliminates all `1,299` MMQ/MMQ-few spills via hybrid RDNA2 tile configs.
-4. **`patches/0007..0008` (`Phase 4` — Lossless `v_dot8_u32_u4` FA & 80-CU `J=32`):** Adds hardware `v_dot8_u32_u4` (`Q4_0`/`Q4_1` FA inner loop, `-32.2%` FA time at `d=16k`) and keeps `J=32` MMQ tiles when `J=64` under-fills `80` CUs (`pp64`: `1.005x` RADV).
-5. **`patches/0009..0014` (`Phase 5` — `Qwen3.5` Fusion, `Q8_1` Epilogues & `F16` KV FA):** Routes thin RDNA2 matrices to `mmvf`, fuses `fused_gdn_gate_beta_f32` and chronological `ssm_conv_silu_qkl2_f32`, fuses inline `Q8_1` cache writes into `rms_norm_f32` and `unary_gated_op_kernel` (`-75.2%` decode `quantize_q8_1`), adds `float4` 80-CU `Gated-DeltaNet`, and adds native `F16` KV support to `flash_attn_ext_rdna2` (`68/68` draft FA dispatches off `flash_attn_tile`).
+1. **`patches/0001` (`MMVQ_PARAMETERS_RDNA2`):** Tunes `B=1` simple/non-K types (`Q4_0..Q5_1`, `Q8_0`, `MXFP4`, `NVFP4`) to `nwarps=2/4, rpb=2` with RDNA2 `halve_iters` factor `6`, while preserving upstream `#34732`'s optimal `nwarps=1, rpb=1` (`B=1` K-quants) and `nwarps=1, rpb=2` (`B=2..8`).
+2. **`patches/0002` (Wave32 DPP / `v_permlanex16_b32` / `v_pk_max_f16`):** Lowers RDNA Wave32 reductions to native DPP `update_dpp`, `v_permlanex16_b32`, and `v_pk_max_f16` while preserving upstream `#32867` `row_mask`/`mask_fallback_is_x`.
+3. **`patches/0003` (`flash_attn_ext_rdna2` + `v_dot8_u32_u4` + `F16` KV):** Adds Wave32-native `flash_attn_ext_rdna2` (`fattn-rdna2.cuh`, `D in {64, 128, 256}`, `Q8_0`/`Q4_0`/`Q4_1`/`F16` KV, hardware `v_dot8_u32_u4`, `DECL_FATTN_MASK(3)`), gated to `K->ne[1] >= 512 && Q->ne[1] <= 2` (`fattn-vec` handles short KV and `Q8_0` `B=1`; `flash_attn_tile` handles `B >= 4`).
+4. **`patches/0004` (Bit-Parallel IQ & LDS LUTs):** Adds carry-free `ggml_cuda_iq_negate4` (`v_xad_u32` + `v_perm_b32`) and `s_bcnt1_i32_b32` sign unpacking (`IQ2_XXS`/`IQ3_XXS`/`IQ3_S`), `B >= 2` LDS IQ LUTs, and `B=1` `Gate+Up` `IQ3_XXS` hoisting, preserving upstream `#35243`/`#35307` `ggml_hip_perm` `IQ2_XS`/`IQ2_S` and `#34122` `[TAG_CONVERT_SCRATCH]`.
+5. **`patches/0005` (Zero-Scratch / Zero-Spill RDNA2 FlashAttention):** Eliminates all `385` `flash_attn_tile`/`flash_attn_ext_vec` spill/scratch kernels on `b13665` (including `#31234` `Q4_0`/`Q8_0` tile spills up to `1,000B`), routes quantized RDNA2 `D=128` to `cols_per_block=32` (`256, 3, 64, 64`) and `D=256` to `cols_per_block=16` (`256, 5, 32, 128`), and tunes `fattn-vec` `nthreads_KQ_q`.
+6. **`patches/0006` (Zero-Spill RDNA2 MMQ & Dead-Stub Trap Guards):** Tunes `J=8,16 -> (128, 2, 32)` (`+20%..+35%` `pp16`/`pp32`), keeps upstream `#35431` spill-free `Q4_K`/`Q5_K`/`Q6_K` `J=32..48 I=128` (with `Q6_K J=24` at `I=64`), and traps dead HIP `NO_DEVICE_CODE` stubs across `mmq`, `mmq-few`, and `gated-delta-net-mma` (`1,425 -> 0`).
+7. **`patches/0007` (Thin `F32`/`F16`/`BF16` `mmvf` Routing):** Adds Z-tiled `col_blocks_in_z` and routes RDNA2 thin matrices (`B <= 64`, `nrows <= 128`) to `mmvf` (supporting `b13665` `T_dst`/`BF16`).
+8. **`patches/0008` (`float4` Wave32 `Gated-DeltaNet` + 80-CU Launch):** Adds coalesced single-column `float4` `S_v=128` Wave32 layout and `2 * nsm` CU occupancy on top of upstream's `prologue`/`replay` kernel, gated to `n_tokens <= 4 || H * n_seqs * (S_v / 16) < 2 * nsm` (`+25%..+37%` decode, `+8%..+13%` `H=4` prefill, zero prefill regression).
+
+*Upstreamed in `b13665` (dropped from prior 14-patch `ee46715` stack):* `Qwen3.5` `ssm_conv_state` & GDN prologue fusion (`#33868`/`#34386`/`#34787`), `RMS_NORM -> MUL` `Q8_1` scratch (`#34122`), and `Q2_K`/`Q4_0`/`Q4_1`/`IQ2_XS`/`IQ2_S` MMQ SRAM layouts (`#35431`/`#35103`/`#35243`).
 
 ### Key Negative Findings (Preserved in [`docs/TECHNICAL_DOSSIER.md`](./docs/TECHNICAL_DOSSIER.md))
 
@@ -87,8 +111,8 @@ Selected single-request server timings contrasting post-prefill generation (`tg 
 
 Use [`AGENT_ADOPT_PROMPT.md`](./AGENT_ADOPT_PROMPT.md) to have a coding agent:
 1. Inspect your live `llama.cpp` checkout, build flags, ROCm GPU capabilities, and service configuration read-only,
-2. Apply `./patches/0001..0014-*.patch` cleanly inside an isolated git worktree (`git am -3`),
-3. Build with `-DGGML_HIP=ON -DGPU_TARGETS=gfx1030 -DGGML_ROCM_NO_VMM=ON`, run [`scripts/audit_hip_resources.py`](./scripts/audit_hip_resources.py) (`0` spills on target families), and run `test-backend-ops`,
+2. Apply `./patches/0001..0008-*.patch` cleanly inside an isolated git worktree (`git am -3`),
+3. Build with `-DGGML_HIP=ON -DGPU_TARGETS=gfx1030 -DGGML_HIP_NO_VMM=ON`, run [`scripts/audit_hip_resources.py`](./scripts/audit_hip_resources.py) (`0` spills on target families), and run `test-backend-ops`,
 4. Run matched baseline-vs-patched benchmarks via [`scripts/bench_ab.sh`](./scripts/bench_ab.sh) + [`scripts/parse_results.py`](./scripts/parse_results.py) and `llama-perplexity`, and
 5. **Ask your explicit confirmation** before staging a side-by-side cutover with 1-line rollback.
 
@@ -97,18 +121,19 @@ Use [`AGENT_ADOPT_PROMPT.md`](./AGENT_ADOPT_PROMPT.md) to have a coding agent:
 ## Option B: Manual Worktree Apply, Build & Benchmark
 
 ```bash
-# 1. Create a clean isolated worktree on upstream llama.cpp (ee46715 recommended)
-git -C /path/to/llama.cpp worktree add -b gfx1030-opt /path/to/worktree ee46715
+# 1. Create a clean isolated worktree on upstream llama.cpp (b13665 / 868803eb5 recommended)
+git -C /path/to/llama.cpp worktree add -b gfx1030-opt /path/to/worktree 868803eb5
 git -C /path/to/worktree am -3 /path/to/llama-cpp-navi21-optimizations/patches/00*.patch
 
-# 2. Build Release for gfx1030 (add -DGGML_VULKAN=ON if co-serving Vulkan; adjust HIPCXX if needed)
-cmake -S /path/to/worktree -B /path/to/worktree/build-gfx1030 -G Ninja \
+# 2. Build Release for gfx1030 (adjust HIPCXX/HIP_PATH if needed)
+HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
+cmake -S /path/to/worktree -B /path/to/worktree/build-gfx1030 \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
-  -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1030 -DGPU_TARGETS=gfx1030 \
-  -DGGML_ROCM_NO_VMM=ON -DGGML_CUDA_FA_ALL_QUANTS=ON \
+  -DGGML_HIP=ON -DGPU_TARGETS=gfx1030 \
+  -DGGML_HIP_NO_VMM=ON -DGGML_CUDA_COMPRESSION_MODE=size \
+  -DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q4_1-q4_1;q8_0-q8_0;f16-f16;bf16-bf16" \
   -DGGML_NATIVE=ON -DGGML_CPU_REPACK=ON
-cmake --build /path/to/worktree/build-gfx1030 --target llama-bench llama-server llama-perplexity test-backend-ops
+cmake --build /path/to/worktree/build-gfx1030 -j"$(nproc)" --target llama-bench llama-server llama-perplexity test-backend-ops
 
 # 3. Audit Wave32 / zero-spill telemetry & run HIP backend unit tests
 ./scripts/audit_hip_resources.py /path/to/worktree/build-gfx1030/bin/libggml-hip.so \
@@ -137,14 +162,14 @@ If you are evaluating existing AMD HIP / Navi 21 branches for `llama.cpp`, these
 
 | Dimension | [`sixvolts/llama-navi21-furnace`](https://github.com/sixvolts/llama-navi21-furnace) | [`stew675/llama-cpp-rdna-boosts`](https://github.com/stew675/llama-cpp-rdna-boosts) | `llama-cpp-navi21-optimizations` (This Repo) |
 |---|---|---|---|
-| **Scope & Footprint** | Full fork (`136` files across `src/llama-graph.cpp`, `common/speculative.cpp`, `src/models/*`, `ggml-cuda`, `deploy/`) | Broad RDNA3/3.5/4 multi-block HIP fork (`~700+` files across `ggml` core, scheduler, `moe-expert-cache`, loader, server, Apache-2.0 `libr4d` GDN ports) | **Minimal `ggml-cuda`-only patch stack** (`14` commits, `28` files, `+4,264 / -485` lines, pure MIT; zero core/model/server diffs) |
+| **Scope & Footprint** | Full fork (`136` files across `src/llama-graph.cpp`, `common/speculative.cpp`, `src/models/*`, `ggml-cuda`, `deploy/`) | Broad RDNA3/3.5/4 multi-block HIP fork (`~700+` files across `ggml` core, scheduler, `moe-expert-cache`, loader, server, Apache-2.0 `libr4d` GDN ports) | **Minimal `ggml-cuda`-only patch stack** (`8` commits on `b13665`, `18` files, `+2,143 / -324` lines, pure MIT; zero core/model/server diffs) |
 | **Primary Hardware Target** | Datacenter `32 GB` Radeon PRO V620 (single & 4x V620 servers, `Swift-1.5-Qwen3.8-27B`, `Inkling-2-Mini`, `Qwen4-35B-A3B`) | `RDNA 4` (`gfx1201`), `RDNA 3.5` (`gfx1151`), `RDNA 3` (`gfx1100`); `gfx1030` explicitly marked *"best-effort: not a supported target... informational, never a delivery gate"* | **Consumer `16 GiB` RX 6900 XT (`gfx1030`)**, tuned & gated directly against both stock HIP and **Mesa RADV Vulkan** |
 | **Small-Batch FlashAttention (`B = 1..8`)** | Keeps `fattn-vec` near stock (`+2/-1`); fixes HIP's broken `max_blocks_per_sm` occupancy calculation inside `flash_attn_tile` (`+217/-42`) and reads `Q` from global memory while converting quantized KV tiles to `FP16` | Centers verify/prefill FA on RDNA 3/4 WMMA and `fattn-tile` re-tuning, folding in selected RDNA2 `fattn-tile` guards | Dedicated Wave32-native **`flash_attn_ext_rdna2`** (`806` lines) holding raw `Q8_0`/`Q4_0`/`Q4_1` & `F16` KV in LDS with **`0 B` FP16 staging**, using `v_dot4_i32_i8`, lossless **`v_dot8_u32_u4`** (`Q4_0`/`Q4_1`), and `v_dot2_f32_f16` |
 | **`IQ3_XXS` & Consumer `16 GiB` Tuning** | Minimal `IQ3_XXS` vector changes (`vecdotq.cuh` `+23/-9`, `mmq-config-rdna2.cuh` `+11/-11`) | Focuses vector/WMMA verify tuning on `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_XS` on RDNA 3/4 | Extensive `IQ3_XXS`/`IQ2`/`IQ3_S` optimization: carry-free **`v_xad_u32` + `v_perm_b32`** sign negation (`s_bcnt1_i32_b32`), `B >= 2` LDS LUT staging, `B = 1` `Gate+Up` IQ hoisting (`+12.2%` `tg`, `2.02x..2.28x` RADV on `pp2..8`), fitting `27B` + `16k` ctx cleanly in `16 GiB` |
 | **Wave32 Intrinsics & `Qwen3.5` Fusion** | `Q8_1` cache (`q8-1-epilogue.cuh`), `convstore`, `mixprep`, `relbias`, `f32` `Gated-DeltaNet` nearly stock (`+2/-2`) | `f3` GDN family focuses on BF16/gfx11 WMMA chunked prefill + small-kernel fusions in a large out-of-tree `ggml-cuda-try-fuse.cu` | Upstream-friendly `fusion.cu` patterns (`fused_gdn_gate_beta_f32`, chronological `ssm_conv_silu_qkl2_f32`, inline DPP `Q8_1` epilogues in `norm.cu`/`unary.cu`), `float4` `80`-CU `Gated-DeltaNet`, native `v_permlanex16_b32` + `v_pk_max_f16`, and `80`-CU `J = 32` MMQ guard |
 | **Upper-Layer Speculative Tooling** | Extensive `common/speculative.cpp` additions (`+499/-10`: cost-aware adaptive draft length, `d2t` reduced draft vocab, per-request RNG) | Integrated 4-axis adaptive MTP framework + server prompt admission | Intentionally omitted to stay a clean drop-in `ggml-cuda` backend patch set |
 
-**Compatibility note:** Because `llama-cpp-navi21-optimizations` modifies zero files outside `ggml/src/ggml-cuda/`, its 14 patches apply cleanly with `git am -3` onto upstream `llama.cpp` `ee46715`. If you run `llama-navi21-furnace` or `rdna-boosts` and want their upper-layer server features (such as adaptive draft length or `d2t` draft vocab), keep the kernel-level `ggml-cuda` implementations cleanly separated — do not double-stack conflicting `fattn-*.cuh`, `mmvq.cu`, or `fusion.cu` patches on top of each other without re-running `scripts/audit_hip_resources.py`, `test-backend-ops`, and Gate B KLD checks.
+**Compatibility note:** Because `llama-cpp-navi21-optimizations` modifies zero files outside `ggml/src/ggml-cuda/`, its 8 patches apply cleanly with `git am -3` onto upstream `llama.cpp` `b13665` (`868803eb5`). If you run `llama-navi21-furnace` or `rdna-boosts` and want their upper-layer server features (such as adaptive draft length or `d2t` draft vocab), keep the kernel-level `ggml-cuda` implementations cleanly separated — do not double-stack conflicting `fattn-*.cuh`, `mmvq.cu`, or `fusion.cu` patches on top of each other without re-running `scripts/audit_hip_resources.py`, `test-backend-ops`, and Gate B KLD checks.
 
 ---
 

@@ -1,30 +1,84 @@
-From d60bd26ae68520dc94ea86d2139efd3ecbab899c Mon Sep 17 00:00:00 2001
+From 11f6d7a9c43bd4c85e19131b289ded44f7282760 Mon Sep 17 00:00:00 2001
 From: Kenneth Perry <63813991+s1mply-parad0x1cal@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 21:57:47 -0500
-Subject: [PATCH 04/14] ggml-cuda: add Wave32-native gfx1030 quantized-KV GQA
- FlashAttention for B=1..8
+Date: Wed, 23 Dec 2026 14:09:16 -0500
+Subject: [PATCH 3/8] ggml-cuda: add Wave32-native gfx1030 FlashAttention
+ (Q8_0/Q4_0/Q4_1/F16) with v_dot8_u32_u4
 
 ---
- ggml/src/ggml-cuda/fattn-rdna2.cuh | 700 +++++++++++++++++++++++++++++
- ggml/src/ggml-cuda/fattn-vec.cuh   |  77 ++++
- ggml/src/ggml-cuda/fattn.cu        |   7 +-
- 3 files changed, 783 insertions(+), 1 deletion(-)
+ ggml/src/ggml-cuda/common-math.cuh |  32 ++
+ ggml/src/ggml-cuda/fattn-rdna2.cuh | 814 +++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/fattn-vec.cuh   |  79 +++
+ ggml/src/ggml-cuda/fattn.cu        |  13 +-
+ 4 files changed, 937 insertions(+), 1 deletion(-)
  create mode 100644 ggml/src/ggml-cuda/fattn-rdna2.cuh
 
+diff --git a/ggml/src/ggml-cuda/common-math.cuh b/ggml/src/ggml-cuda/common-math.cuh
+index 51efa2850..0d0323d40 100644
+--- a/ggml/src/ggml-cuda/common-math.cuh
++++ b/ggml/src/ggml-cuda/common-math.cuh
+@@ -69,6 +69,38 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
+ #endif // defined(GGML_USE_HIP)
+ }
+ 
++#if defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4))
++#define GGML_HIP_DOT8_AVAILABLE 1
++#else
++#define GGML_HIP_DOT8_AVAILABLE 0
++#endif
++
++static __device__ __forceinline__ int ggml_cuda_sdot8(const int a, const int b, int c) {
++#if GGML_HIP_DOT8_AVAILABLE
++    return __builtin_amdgcn_sdot8(a, b, c, false);
++#else
++    GGML_UNUSED_VARS(a, b);
++    return c;
++#endif
++}
++
++static __device__ __forceinline__ uint32_t ggml_cuda_udot8(const uint32_t a, const uint32_t b, uint32_t c) {
++#if GGML_HIP_DOT8_AVAILABLE
++    return __builtin_amdgcn_udot8(a, b, c, false);
++#else
++    GGML_UNUSED_VARS(a, b);
++    return c;
++#endif
++}
++
++static __device__ __forceinline__ void ggml_hip_pack_u8_pair_to_u4(
++        const uint32_t u0_s8, const uint32_t u1_s8, uint32_t & yh, uint32_t & yl) {
++    const uint32_t u0 = u0_s8 ^ 0x80808080u;
++    const uint32_t u1 = u1_s8 ^ 0x80808080u;
++    yh = ((u0 >> 4) & 0x0F0F0F0Fu) | (u1 & 0xF0F0F0F0u);
++    yl = (u0 & 0x0F0F0F0Fu) | ((u1 & 0x0F0F0F0Fu) << 4);
++}
++
+ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const float v, const float u) {
+     acc += v*u;
+ }
 diff --git a/ggml/src/ggml-cuda/fattn-rdna2.cuh b/ggml/src/ggml-cuda/fattn-rdna2.cuh
 new file mode 100644
-index 0000000..d241e25
+index 000000000..febd87d72
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-rdna2.cuh
-@@ -0,0 +1,700 @@
+@@ -0,0 +1,814 @@
 +#pragma once
 +
-+#include "common.cuh"
++#include "common-context.cuh"
++#include "common-launch.cuh"
++#include "common-reduce.cuh"
++#include "common-math.cuh"
 +#include "fattn-common.cuh"
++#include "fattn-vec-quant.cuh"
++
++#ifndef GGML_RDNA2_FA_DOT8
++#define GGML_RDNA2_FA_DOT8 1
++#endif
 +
 +template <ggml_type type>
 +static constexpr __device__ __host__ int ggml_cuda_fattn_rdna2_row_bytes(const int D) {
-+    if constexpr (type == GGML_TYPE_Q8_0) {
++    if constexpr (type == GGML_TYPE_F16) {
++        return D * int(sizeof(half));
++    } else if constexpr (type == GGML_TYPE_Q8_0) {
 +        return (D / QK8_0) * int(sizeof(block_q8_0));
 +    } else if constexpr (type == GGML_TYPE_Q4_0) {
 +        return (D / QK4_0) * int(sizeof(block_q4_0));
@@ -131,14 +185,32 @@ index 0000000..d241e25
 +    return 2;
 +}
 +
-+template <ggml_type type_K, int W, int cpw>
++template <ggml_type type_K, int W, int cpw, int q_i32_c, int q_i32_k, int q_ds_c, int q_h2_c, int q_h2_k>
 +static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
 +        const char * GGML_CUDA_RESTRICT K_row,
 +        const int sub_lane,
-+        const int (&Q_i32)[cpw][8],
-+        const float2 (&Q_ds)[cpw],
++        const int (&Q_i32)[q_i32_c][q_i32_k],
++        const float2 (&Q_ds)[q_ds_c],
++        const half2 (&Q_h2)[q_h2_c][q_h2_k],
 +        float (&out_terms)[cpw]) {
-+    if constexpr (type_K == GGML_TYPE_Q8_0) {
++    if constexpr (type_K == GGML_TYPE_F16) {
++        const uint2 * blk_u2 = (const uint2 *) (K_row + sub_lane * 64);
++#pragma unroll
++        for (int jc0 = 0; jc0 < cpw; ++jc0) {
++            out_terms[jc0] = 0.0f;
++        }
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const uint2 v2 = blk_u2[i];
++            const half2 kh0 = *((const half2 *) &v2.x);
++            const half2 kh1 = *((const half2 *) &v2.y);
++#pragma unroll
++            for (int jc0 = 0; jc0 < cpw; ++jc0) {
++                ggml_cuda_mad(out_terms[jc0], kh0, Q_h2[jc0][2 * i + 0]);
++                ggml_cuda_mad(out_terms[jc0], kh1, Q_h2[jc0][2 * i + 1]);
++            }
++        }
++    } else if constexpr (type_K == GGML_TYPE_Q8_0) {
 +        const int byte_start = sub_lane * int(sizeof(block_q8_0));
 +        const int aligned8   = byte_start & ~7;
 +        const int off2       = (byte_start - aligned8) >> 1;
@@ -211,6 +283,27 @@ index 0000000..d241e25
 +            }
 +        }
 +
++#if GGML_HIP_DOT8_AVAILABLE && GGML_RDNA2_FA_DOT8
++        uint32_t sw = 0;
++#pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            sw = ggml_cuda_udot8(q_packed[q], 0x11111111u, sw);
++        }
++        const int sw128 = int(sw << 7);
++
++#pragma unroll
++        for (int jc0 = 0; jc0 < cpw; ++jc0) {
++            uint32_t uhi = 0;
++            uint32_t ulo = 0;
++#pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                uhi = ggml_cuda_udot8(q_packed[q], uint32_t(Q_i32[jc0][q + 0]), uhi);
++                ulo = ggml_cuda_udot8(q_packed[q], uint32_t(Q_i32[jc0][q + 4]), ulo);
++            }
++            const int sumi = int((uhi << 4) + ulo) - sw128;
++            out_terms[jc0] = kd * (Q_ds[jc0].x * float(sumi) - 8.0f * Q_ds[jc0].y);
++        }
++#else
 +#pragma unroll
 +        for (int jc0 = 0; jc0 < cpw; ++jc0) {
 +            int sumi = 0;
@@ -223,6 +316,7 @@ index 0000000..d241e25
 +            }
 +            out_terms[jc0] = kd * (Q_ds[jc0].x * float(sumi) - 8.0f * Q_ds[jc0].y);
 +        }
++#endif
 +    } else if constexpr (type_K == GGML_TYPE_Q4_1) {
 +        const int byte_start = sub_lane * int(sizeof(block_q4_1));
 +        const int aligned8   = byte_start & ~7;
@@ -241,6 +335,28 @@ index 0000000..d241e25
 +        const half2 dm_h2 = *((const half2 *) &dm_u32);
 +        const float2 kdm = __half22float2(dm_h2);
 +
++#if GGML_HIP_DOT8_AVAILABLE && GGML_RDNA2_FA_DOT8
++        uint32_t sw = 0;
++#pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            sw = ggml_cuda_udot8(w[w_idx + 1 + q], 0x11111111u, sw);
++        }
++        const int sw128 = int(sw << 7);
++
++#pragma unroll
++        for (int jc0 = 0; jc0 < cpw; ++jc0) {
++            uint32_t uhi = 0;
++            uint32_t ulo = 0;
++#pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                const uint32_t pq = w[w_idx + 1 + q];
++                uhi = ggml_cuda_udot8(pq, uint32_t(Q_i32[jc0][q + 0]), uhi);
++                ulo = ggml_cuda_udot8(pq, uint32_t(Q_i32[jc0][q + 4]), ulo);
++            }
++            const int sumi = int((uhi << 4) + ulo) - sw128;
++            out_terms[jc0] = kdm.x * (Q_ds[jc0].x * float(sumi)) + kdm.y * Q_ds[jc0].y;
++        }
++#else
 +#pragma unroll
 +        for (int jc0 = 0; jc0 < cpw; ++jc0) {
 +            int sumi = 0;
@@ -254,8 +370,9 @@ index 0000000..d241e25
 +            }
 +            out_terms[jc0] = kdm.x * (Q_ds[jc0].x * float(sumi)) + kdm.y * Q_ds[jc0].y;
 +        }
++#endif
 +    }
-+    GGML_UNUSED(W);
++    GGML_UNUSED_VARS(W, Q_i32, Q_ds, Q_h2);
 +    return 0.0f;
 +}
 +
@@ -290,8 +407,8 @@ index 0000000..d241e25
 +    GGML_UNUSED_VARS(KV_rows_ptr, ne00, ne03, ne10, ne13, ne31, bias);
 +
 +    static_assert(D == 64 || D == 128 || D == 256, "fattn-rdna2 requires D in {64, 128, 256}");
-+    static_assert(type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1, "unsupported type_K");
-+    static_assert(type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1, "unsupported type_V");
++    static_assert(type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1, "unsupported type_K");
++    static_assert(type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1, "unsupported type_V");
 +    static_assert(ncols1 >= 1 && ncols1 <= 4, "bad ncols1");
 +    static_assert(ncols2 == 1 || ncols2 == 2 || ncols2 == 4 || ncols2 == 6, "bad ncols2");
 +
@@ -342,8 +459,10 @@ index 0000000..d241e25
 +
 +    __shared__ __align__(16) char KV_smem[kv_smem_bytes];
 +
-+    int    Q_i32[cpw][8];
-+    float2 Q_ds [cpw];
++    constexpr bool k_is_f16 = type_K == GGML_TYPE_F16;
++    int    Q_i32[k_is_f16 ? 1 : cpw][k_is_f16 ? 1 : 8];
++    float2 Q_ds [k_is_f16 ? 1 : cpw];
++    half2  Q_h2 [k_is_f16 ? cpw : 1][k_is_f16 ? 16 : 1];
 +
 +    constexpr int v_chunks      = D == 256 ? 2 : 1;
 +    constexpr int elems_chunk   = D == 64 ? 2 : 4;
@@ -366,8 +485,30 @@ index 0000000..d241e25
 +
 +    ggml_cuda_pdl_sync();
 +
-+    // Quantize warp's Q columns into Q8_1 registers (each lane holds block ib = sub_lane).
-+    {
++    // Quantize warp's Q columns into Q8_1 registers (or scaled half2 registers for F16 K).
++    if constexpr (k_is_f16) {
++#pragma unroll
++        for (int jc0 = 0; jc0 < cpw; ++jc0) {
++            const int jc      = int(threadIdx.y) * cpw + jc0;
++            const int j_jc    = jc / ncols2;
++            const int c_jc    = jc % ncols2;
++            const bool q_valid = (ncols1 == 1) || (col_Q_0 + j_jc < int(ne01.z));
++
++            if (!q_valid) {
++#pragma unroll
++                for (int q = 0; q < 16; ++q) {
++                    Q_h2[jc0][q] = make_half2(0.0f, 0.0f);
++                }
++            } else {
++                const float2 * Q_col = Q_f2 + int64_t(c_jc) * s02 + int64_t(col_Q_0 + j_jc) * s01 + sub_lane * 16;
++#pragma unroll
++                for (int q = 0; q < 16; ++q) {
++                    const float2 qf = Q_col[q];
++                    Q_h2[jc0][q] = make_half2(qf.x * scale, qf.y * scale);
++                }
++            }
++        }
++    } else {
 +        int    * tmp_q_i32 = (int    *) (KV_smem + int(threadIdx.y) * q_smem_stride);
 +        float2 * tmp_q_ds  = (float2 *) (tmp_q_i32 + q_q8_words_pad);
 +
@@ -394,15 +535,30 @@ index 0000000..d241e25
 +                }
 +                ggml_cuda_syncwarp();
 +                Q_ds[jc0] = tmp_q_ds[sub_lane];
++#if GGML_HIP_DOT8_AVAILABLE && GGML_RDNA2_FA_DOT8
++                if constexpr (type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) {
 +#pragma unroll
-+                for (int q = 0; q < 8; ++q) {
-+                    Q_i32[jc0][q] = tmp_q_i32[sub_lane * 8 + q];
++                    for (int q = 0; q < 4; ++q) {
++                        const uint32_t u0 = uint32_t(tmp_q_i32[sub_lane * 8 + q + 0]);
++                        const uint32_t u1 = uint32_t(tmp_q_i32[sub_lane * 8 + q + 4]);
++                        uint32_t yh, yl;
++                        ggml_hip_pack_u8_pair_to_u4(u0, u1, yh, yl);
++                        Q_i32[jc0][q + 0] = int(yh);
++                        Q_i32[jc0][q + 4] = int(yl);
++                    }
++                } else
++#endif
++                {
++#pragma unroll
++                    for (int q = 0; q < 8; ++q) {
++                        Q_i32[jc0][q] = tmp_q_i32[sub_lane * 8 + q];
++                    }
 +                }
 +                ggml_cuda_syncwarp();
 +            }
 +        }
++        __syncthreads();
 +    }
-+    __syncthreads();
 +
 +    const int k_VKQ_max  = KV_max ? KV_max[sequence * int(gridDim.x) + int(blockIdx.x)] : ne11;
 +    const int k_align    = ggml_cuda_fattn_rdna2_align_mode(K_c, s11);
@@ -452,7 +608,7 @@ index 0000000..d241e25
 +            const char * K_row = K_smem_ptr + r_safe * K_stride_smem;
 +
 +            float terms[cpw];
-+            ggml_cuda_fattn_rdna2_block_qkt<type_K, W, cpw>(K_row, sub_lane, Q_i32, Q_ds, terms);
++            ggml_cuda_fattn_rdna2_block_qkt<type_K, W, cpw>(K_row, sub_lane, Q_i32, Q_ds, Q_h2, terms);
 +
 +#pragma unroll
 +            for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -530,7 +686,7 @@ index 0000000..d241e25
 +#if defined(FAST_FP16_AVAILABLE)
 +            if constexpr (use_half2_vkq) {
 +                constexpr dequantize_V_t dequantize_V_h = get_dequantize_V<type_V, half, elems_chunk>();
-+                half2 v_reg[vkq_h2_elems];
++                __align__(8) half2 v_reg[vkq_h2_elems];
 +                if constexpr (pre_deq_v_smem) {
 +                    const half2 * V_row_h2 = V_smem_h2 + r * V_deq_stride;
 +#pragma unroll
@@ -712,38 +868,43 @@ index 0000000..d241e25
 +    bool use_half2_vkq = true, bool pre_deq_v_smem = false, bool split_kv_smem = false>
 +static void ggml_cuda_flash_attn_ext_rdna2_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float logit_softcap) {
 +    constexpr size_t nbytes_shared = 0;
++    constexpr bool need_f16_K = type_K == GGML_TYPE_F16;
++    constexpr bool need_f16_V = type_V == GGML_TYPE_F16;
 +    fattn_kernel_t fattn_kernel = logit_softcap == 0.0f
 +        ? flash_attn_ext_rdna2<D, ncols1, ncols2, nwarps, type_K, type_V, false, use_half2_vkq, pre_deq_v_smem, split_kv_smem>
 +        : flash_attn_ext_rdna2<D, ncols1, ncols2, nwarps, type_K, type_V, true,  use_half2_vkq, pre_deq_v_smem, split_kv_smem>;
-+    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, WARP_SIZE, false, false, false, false);
++    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, WARP_SIZE, need_f16_K, need_f16_V, false, false);
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
-index 245df5d..865c7de 100644
+index ff6671158..7597806e5 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
-@@ -1,5 +1,6 @@
- #include "common.cuh"
+@@ -4,6 +4,7 @@
+ #include "common-math.cuh"
  #include "fattn-common.cuh"
+ #include "fattn-vec-quant.cuh"
 +#include "fattn-rdna2.cuh"
  
  static int ggml_cuda_fattn_vec_get_nthreads_host(const int cc) {
      return 128;
-@@ -609,6 +610,82 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
+@@ -603,6 +604,84 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
      // the kv_rows variant exists for one query per sequence without softcap
      GGML_ASSERT(!dst->src[5] || (Q->ne[1] == 1 && logit_softcap == 0.0f));
  
 +    if constexpr ((D == 64 || D == 128 || D == 256) &&
-+            (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) &&
-+            (type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1)) {
++            (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) &&
++            (type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1)) {
 +        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-+        if (GGML_CUDA_CC_IS_RDNA2(cc) && !dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
++        const ggml_tensor * K_rdna2 = dst->src[1];
++        if (GGML_CUDA_CC_IS_RDNA2(cc) && !dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst) &&
++                K_rdna2->ne[1] >= 512 && !(type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0 && Q->ne[1] == 1)) {
 +            const ggml_tensor * K    = dst->src[1];
 +            const ggml_tensor * mask = dst->src[3];
 +            float max_bias = 0.0f;
 +            memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 +            const int gqa_ratio = Q->ne[2] / K->ne[2];
 +            constexpr bool h2_vkq  = true;
-+            constexpr bool deq_v   = type_V != GGML_TYPE_Q8_0;
++            constexpr bool deq_v   = type_V != GGML_TYPE_Q8_0 && type_V != GGML_TYPE_F16;
 +            constexpr bool split_s = false;
 +
 +            bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f &&
@@ -812,23 +973,36 @@ index 245df5d..865c7de 100644
          constexpr int cols_per_block = 1;
          if (logit_softcap == 0.0f) {
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index f19ed62..a47d886 100644
+index 2460f385d..c05ceaa32 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -875,7 +875,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
-                 }
-             }
-         } else {
--            if (Q->ne[1] <= 2) {
-+            const bool rdna2_qkv_fa = GGML_CUDA_CC_IS_RDNA2(cc) &&
-+                (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) &&
-+                (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q4_1) &&
-+                (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q4_1) &&
-+                ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
-+            if (Q->ne[1] <= (rdna2_qkv_fa ? 8 : 2)) {
-                 return BEST_FATTN_KERNEL_VEC;
-             }
-         }
+@@ -76,6 +76,7 @@ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params,
+ 
+ DECL_FATTN_MASK(1);
+ DECL_FATTN_MASK(2);
++DECL_FATTN_MASK(3);
+ DECL_FATTN_MASK(4);
+ DECL_FATTN_MASK(8);
+ DECL_FATTN_MASK(16);
+@@ -1167,7 +1168,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+ 
+     // If there are no tensor cores available, use the generic tile kernel:
+     if (can_use_vector_kernel) {
+-        if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
++        const bool rdna2_qkv_fa = GGML_CUDA_CC_IS_RDNA2(cc) &&
++            K->ne[1] >= 512 &&
++            (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) &&
++            (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q4_1) &&
++            (V->type == GGML_TYPE_F16 || V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q4_1) &&
++            ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
++        if (rdna2_qkv_fa) {
++            if (Q->ne[1] <= 2) {
++                return BEST_FATTN_KERNEL_VEC;
++            }
++        } else if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+             if (Q->ne[1] == 1) {
+                 if (!gqa_opt_applies) {
+                     return BEST_FATTN_KERNEL_VEC;
 -- 
 2.56.1
 

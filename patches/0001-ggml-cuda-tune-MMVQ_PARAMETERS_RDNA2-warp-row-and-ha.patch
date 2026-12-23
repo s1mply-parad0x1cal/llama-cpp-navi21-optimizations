@@ -1,0 +1,123 @@
+From b220ccb25e9a1febad674368da4778bd8c556a21 Mon Sep 17 00:00:00 2001
+From: Kenneth Perry <63813991+s1mply-parad0x1cal@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:07:16 -0500
+Subject: [PATCH 1/8] ggml-cuda: tune MMVQ_PARAMETERS_RDNA2 warp, row, and
+ halve-iters geometry
+
+---
+ ggml/src/ggml-cuda/mmvq.cu | 61 ++++++++++++++++++++++++++++----------
+ 1 file changed, 46 insertions(+), 15 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 1c40c7e36..68785dce1 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -519,6 +519,37 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+ #endif
+ }
+ 
++static constexpr __host__ __device__ bool mmvq_rdna2_simple_b1(ggml_type type) {
++    switch (type) {
++        case GGML_TYPE_Q4_0:
++        case GGML_TYPE_Q4_1:
++        case GGML_TYPE_Q5_0:
++        case GGML_TYPE_Q5_1:
++        case GGML_TYPE_Q8_0:
++        case GGML_TYPE_MXFP4:
++        case GGML_TYPE_NVFP4:
++            return true;
++        default:
++            return false;
++    }
++}
++
++static constexpr __host__ __device__ bool mmvq_rdna2_simple_or_k(ggml_type type) {
++    if (mmvq_rdna2_simple_b1(type)) {
++        return true;
++    }
++    switch (type) {
++        case GGML_TYPE_Q4_K:
++        case GGML_TYPE_Q5_K:
++        case GGML_TYPE_Q6_K:
++        case GGML_TYPE_IQ4_NL:
++        case GGML_TYPE_IQ4_XS:
++            return true;
++        default:
++            return false;
++    }
++}
++
+ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
+         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
+@@ -667,6 +698,12 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
+         }
+         return generic;
+     }
++    if (table_id == MMVQ_PARAMETERS_RDNA2) {
++        if (ncols_dst == 1 && mmvq_rdna2_simple_b1(type)) {
++            return (!small_k && halve_iters) ? 4 : 2;
++        }
++        return 1;
++    }
+     if (table_id == MMVQ_PARAMETERS_ORIN) {
+         return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
+     }
+@@ -691,18 +728,10 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
+ 
+ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+     if (table_id == MMVQ_PARAMETERS_RDNA2) {
+-        switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
+-            case 2:
+-            case 3:
+-            case 4:
+-            case 5:
+-            case 6:
+-            case 7:
+-            case 8:
+-                return 2;
+-            default:
+-                return 1;
++        if (ncols_dst == 1) {
++            return small_k ? nwarps : (mmvq_rdna2_simple_b1(type) ? 2 : 1);
+         }
++        return (ncols_dst >= 2 && ncols_dst <= 8) ? 2 : 1;
+     }
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
+         switch (ncols_dst) {
+@@ -1413,7 +1442,7 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
+ 
+     // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
+     const auto should_halve_iters = [&] {
+-        if (table_id != MMVQ_PARAMETERS_GB10) {
++        if (table_id != MMVQ_PARAMETERS_GB10 && table_id != MMVQ_PARAMETERS_RDNA2) {
+             return false;
+         }
+ 
+@@ -1429,8 +1458,9 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
+         // An odd trip count leaves half the wider block idle for its last iteration, that tail is
+         // only affordable once the loop is long enough to dilute it to an eighth of the work (observation).
+         const int idle = iters_wide * 2 - iters;
++        const int idle_factor = table_id == MMVQ_PARAMETERS_RDNA2 ? 6 : 8;
+ 
+-        return idle * 8 <= iters_wide * 2;
++        return idle * idle_factor <= iters_wide * 2;
+     };
+ 
+     const bool small_k = should_use_small_k();
+@@ -1474,9 +1504,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
+     const bool has_fusion = mmvq_has_fusion(fusion);
+     GGML_ASSERT((ncols_dst == 1 || !has_fusion) && "fusion only supported for ncols_dst=1");
+ 
+-    // Avoid compiling a second GB10 kernel for types whose block width does not change.
++    // Avoid compiling a second GB10/RDNA2 kernel for types whose block width does not change.
+     static constexpr bool can_halve_iters =
+-        calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10);
++        (calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10,  false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10)) ||
++        (calc_nwarps(type, 1, MMVQ_PARAMETERS_RDNA2, false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_RDNA2));
+     const auto flags = ncols_dst == 1 ? mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, has_ids) : std::pair<bool, bool>{};
+     const bool small_k     = flags.first;
+     const bool halve_iters = can_halve_iters && flags.second;
+-- 
+2.56.1
+

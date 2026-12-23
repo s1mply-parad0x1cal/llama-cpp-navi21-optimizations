@@ -21,19 +21,19 @@ Follow these 5 phases strictly in order:
 1. Create a clean, isolated git worktree from my `llama.cpp` repository branched at my live deployed commit (or `HEAD` if uncommitted/untagged — warn me if the checkout has local modifications):
    - Do not modify my main checkout or live binaries.
 2. Prepare a clean baseline reference binary matching my live build flags (either reuse my existing untouched deployed binary via a read-only symlink/wrapper or build a matched baseline worktree build if none is cleanly callable for `llama-bench` / `test-backend-ops` / `llama-perplexity`).
-3. Apply `patches/0001-*.patch` through `patches/0014-*.patch` in numeric order (`git am -3`) inside the new isolated worktree:
-   - If my `llama.cpp` commit matches `ee46715`, all 14 patches should apply cleanly.
+3. Apply `patches/0001-*.patch` through `patches/0008-*.patch` in numeric order (`git am -3`) inside the new isolated worktree:
+   - If my `llama.cpp` commit matches `868803eb5` (`b13665`), all 8 patches should apply cleanly.
    - If upstream `ggml/src/ggml-cuda/` has drifted and `git am` reports conflicts, resolve minimally while strictly preserving these tested `gfx1030` invariants:
      - Keep all changes strictly under `ggml/src/ggml-cuda/` and gated to `RDNA2` / `GGML_CUDA_CC_IS_RDNA2(cc)` so RDNA 3/4, NVIDIA CUDA, Vulkan, and CPU paths remain completely untouched.
      - Keep `#if defined(GGML_USE_HIP) __builtin_trap();` stub guards (replacing `NO_DEVICE_CODE;` stubs) so `abort()` hostcall scratch cannot creep into `fattn-tile`, `fattn-vec`, `mmq`, `mmq-few`, or `gated-delta-net-mma`.
-     - Keep strict chronological causal accumulation order in `ssm-conv.cu` (`hist[0..k1-1]` before `x_new * w[k1]`) and `ggml_nrows <= 64` runtime gating on `fused_gdn_gate_beta_f32`.
-     - Keep `GGML_RDNA2_MMVQ_FUSE_MAX_NCOLS = 1`, `GGML_RDNA2_IQ_LDS_MIN_NCOLS = 2`, `MMVQ_PARAMETERS_RDNA2` unmodified, and `GGML_CUDA_GRAPH_CHUNK_SIZE` at default `512`.
+     - Preserve upstream `b13665` `MMVQ_PARAMETERS_RDNA2` `nwarps=1, rpb=1` for `B=1` K-quants (`Q4_K`/`Q5_K`/`Q6_K`) and `nwarps=1, rpb=2` for `B=2..8`; keep `nwarps=2/4, rpb=2` for `B=1` simple/non-K types (`Q4_0..Q5_1`, `Q8_0`, `MXFP4`, `NVFP4`).
+     - Keep `GGML_RDNA2_IQ_LDS_MIN_NCOLS = 2`, `GGML_RDNA2_MMVQ_HOIST = 0`, `flash_attn_ext_rdna2` gated to `K->ne[1] >= 512 && Q->ne[1] <= 2`, and `gated_delta_net` `vec4_col` gated to `n_tokens <= 4 || H * n_seqs * (S_v / 16) < 2 * nsm`.
      - Keep `v_dot8_u32_u4` strictly in `flash_attn_ext_rdna2` (do not add `udot8`/`sdot8` to `MMVQ` or `MMQ` where per-block `sw` compensation hurts performance/spills, and do not enable non-temporal/`slc` weight loads that bypass `MALL`).
 
 ## Phase 3: Isolated Build, Gate A Audit & Unit Tests
 1. Build in a clean Release build directory inside the worktree using my live CMake flags plus:
-   `-DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1030 -DGPU_TARGETS=gfx1030 -DGGML_ROCM_NO_VMM=ON`
-   (Adjust `gfx1030` only if targeting `gfx1031`/`gfx1032`, and keep `GGML_CUDA_FA_ALL_QUANTS` or at least `q8_0-q8_0,q4_0-q4_0,q4_1-q4_1,f16-f16` enabled).
+   `-DGGML_HIP=ON -DGPU_TARGETS=gfx1030 -DGGML_HIP_NO_VMM=ON -DGGML_CUDA_COMPRESSION_MODE=size`
+   (Adjust `gfx1030` only if targeting `gfx1031`/`gfx1032`, and keep `GGML_CUDA_FA_QUANTS="q4_0-q4_0;q4_1-q4_1;q8_0-q8_0;f16-f16;bf16-bf16"` or `GGML_CUDA_FA_ALL_QUANTS=ON`).
 2. Run `scripts/audit_hip_resources.py <path/to/libggml-hip.so> --out-json gate_a.json --out-md gate_a.md --arch gfx1030` and verify:
    - `non_wave32_count = 0`
    - `0` scratch bytes and `0` VGPR/SGPR spills across all active kernel families (`mul_mat_vec_q`, `mul_mat_q`, `mul_mat_q_few`, `flash_attn_tile`, `flash_attn_ext_vec`, `flash_attn_ext_rdna2`, `gated_delta_net`/`fused_gdn`, `ssm_conv`, `mul_mat_vec_f`, `rms_norm_f32`, `unary_gated_op_kernel`).
