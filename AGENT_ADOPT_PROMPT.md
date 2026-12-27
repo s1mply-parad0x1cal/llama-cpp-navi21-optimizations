@@ -14,8 +14,13 @@ Follow these 5 phases strictly in order:
    - Confirm at least one RDNA 2 GPU is present: `gfx1030` (Navi 21: RX 6800/6800 XT/6900 XT/6950 XT, Radeon PRO W6800/V620) is primary; `gfx1031` (RX 6700 XT) and `gfx1032` (RX 6600 XT) share RDNA2 Wave32/`v_dot4`/`v_dot8` ISA under their respective `GPU_TARGETS`. Note that `gfx1010` (RDNA 1) lacks `v_dot4`/`v_dot8` — stop and warn me if no RDNA 2 (`gfx103x`) GPU is present.
 2. Locate my active `llama.cpp` deployment and build configuration:
    - Check running processes / routers / systemd units / container mounts / symlinks for `llama-server` or `llama-cli` (for example `llama-swap`, `systemd --user`, `systemctl`, `which llama-server`).
-   - Record the active binary path, its `llama-server --version` / git commit, its CMake build cache (`CMakeCache.txt` if present so we preserve `GGML_HIP`, `GGML_ROCM_NO_VMM`, `GGML_HIP_GRAPHS`, `GGML_VULKAN`, `GGML_CPU_REPACK`, `GGML_NATIVE`, `GPU_TARGETS`), the underlying `llama.cpp` source checkout path, and which GPU device indices/backends are active.
-3. Read `README.md`, `docs/TECHNICAL_DOSSIER.md`, `patches/*.patch`, and `scripts/` in this `navi21-optimizations` repository so you know the exact invariants and harness scripts.
+   - Record the active binary path, its `llama-server --version` / git commit, its CMake build cache (`CMakeCache.txt` if present so we preserve `GGML_HIP`, `GGML_HIP_NO_VMM`, `GGML_HIP_GRAPHS`, `GGML_VULKAN`, `GGML_CPU_REPACK`, `GGML_NATIVE`, `GPU_TARGETS`), the underlying `llama.cpp` source checkout path, and which GPU device indices/backends are active.
+3. Read only the canonical context in this `navi21-optimizations` repository (avoid glob-reading `patches/*.patch`, which doubles tokens via `combined-*.patch`, and avoid legacy gitignored `ee46715` phase scripts under `scripts/`):
+   - `AGENTS.md` (canonical invariants and active vs archived paths)
+   - `README.md` (current `b13665` summary and build flags)
+   - `docs/TECHNICAL_DOSSIER.md` (top canonical `b13665` section; Phases 0–5 `ee46715` are historical archive)
+   - Patch subjects only via `head -n 20 patches/00*.patch` (read full diffs only for conflicting patches; never read `patches/combined-*.patch` alongside `00*.patch`)
+   - Tracked scripts only on demand: `scripts/audit_hip_resources.py`, `scripts/bench_ab.sh`, `scripts/parse_results.py`
 
 ## Phase 2: Clean Isolated Worktree & Patch Stack Application
 1. Create a clean, isolated git worktree from my `llama.cpp` repository branched at my live deployed commit (or `HEAD` if uncommitted/untagged — warn me if the checkout has local modifications):

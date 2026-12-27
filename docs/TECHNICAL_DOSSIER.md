@@ -2,8 +2,34 @@
 
 - **Hardware Target:** AMD Radeon RX 6900 XT (`Navi 21 XTX`, RDNA 2 `gfx1030`, `16,368 MiB` GDDR6 @ `512 GB/s`, `80` Compute Units / `40` WGPs, Wave32 native SIMD32, `128 MB` Infinity Cache / `MALL`, `64 KiB` LDS per CU, `1,024` 32-bit VGPRs per SIMD32 in `8`-VGPR allocation granules, native `v_dot4_i32_i8`, `v_dot8_u32_u4`, `v_dot2_f32_f16`, `v_pk_fma_f16`, Wave32 DPP + `v_permlanex16_b32`, `s_bcnt1_i32_b32`; no WMMA / Matrix Cores)
 - **Toolchain & Evidence Basis:** Linux ROCm `7.2` HIP (`hipcc` / `clang++`), `llvm-objcopy`, `llvm-readobj --notes`, `llvm-objdump`, `rocprofv3` (`--kernel-trace --hip-runtime-trace --memory-copy-trace --scratch-memory-trace`), `test-backend-ops`, `llama-perplexity`, `llama-bench`, and `llama-server`
-- **Codebase Base & Stack:** Upstream `llama.cpp` commit `ee46715` (`b12927`) -> commits `29a7f76..4e7c7f2` (`14` atomic patches, `28` files strictly inside `ggml/src/ggml-cuda/`, `+4,264 / -485` lines)
-- **Primary Evaluation Models (`Qwen3.5` hybrid Gated-DeltaNet + gated-attention MTP models, `D = 256`, `gqa_ratio = 6` on 27B and `4` on 9B):**
+- **Current Codebase Base & Stack (`b13665`):** Upstream `llama.cpp` commit `868803eb5` (`b13665`) -> `8e0a273e3` (`8` atomic patches `0001..0008`, `18` files strictly inside `ggml/src/ggml-cuda/`, `+2,143 / -324` lines; `10,304` kernels audited across `163` HSACOs, `0` non-Wave32, `0` spills/scratch across all target families)
+- **Current Evaluation Suite (`b13665`):** `Qwen3-8B-Q8_0`, `Gemma-4-12B-Q6_K_XL`, `Mellum2.1-12B-A2.5B-Q6_K`, `LFM2.5-24B-A2B-Q4_K_M`, `MiniCPM5-15B-A2.5B-Q4_K_M`, `gpt-oss-20b-MXFP4`, plus `GATED_DELTA_NET` `perf` — full dataset in [`../benchmarks/b13665_rebase_868803eb.md`](../benchmarks/b13665_rebase_868803eb.md)
+- **Historical Archive (`ee46715` / `b12927`):** Sections 1–4 below document the superseded 14-patch `ee46715` (`29a7f76..4e7c7f2`) Phases 0–5 campaign preserved for architectural rationale and negative-ablation provenance.
+
+---
+
+## 0. Current Canonical `b13665` Stack (`868803eb5..8e0a273e3`, 8 Patches)
+
+| Patch | Area | Summary (Upstream `b13665` Forward-Port) |
+|---|---|---|
+| `0001` | `MMVQ_PARAMETERS_RDNA2` | `B=1` simple/non-K types (`Q4_0..Q5_1`, `Q8_0`, `MXFP4`, `NVFP4`) `nwarps=2/4, rpb=2` + `halve_iters` factor `6`; preserves `#34732` `nwarps=1, rpb=1` (`B=1` K-quants) and `nwarps=1, rpb=2` (`B=2..8`) |
+| `0002` | Wave32 DPP | Native `v_permlanex16_b32`, `update_dpp`, `v_pk_max_f16` preserving `#32867` `row_mask`/`mask_fallback_is_x` |
+| `0003` | `flash_attn_ext_rdna2` | `fattn-rdna2.cuh` (`D in {64,128,256}`, `Q8_0`/`Q4_0`/`Q4_1`/`F16` KV, `v_dot8_u32_u4`, `DECL_FATTN_MASK(3)`), gated to `K->ne[1] >= 512 && Q->ne[1] <= 2` |
+| `0004` | IQ / LDS LUTs | Bit-parallel `ggml_cuda_iq_negate4` (`v_xad_u32`+`v_perm_b32`) & `s_bcnt1_i32_b32` (`IQ2_XXS`/`IQ3_XXS`/`IQ3_S`), `B>=2` LDS LUTs, `B=1` `IQ3_XXS` hoist; keeps upstream `#35243`/`#35307` `IQ2_XS`/`IQ2_S` and `#34122` `[TAG_CONVERT_SCRATCH]` |
+| `0005` | Zero-Spill FA | Eliminates `385` `flash_attn_tile`/`flash_attn_ext_vec` spill/scratch kernels (incl. `#31234` `Q4_0`/`Q8_0`); quantized `D=128` -> `cols=32`, `D=256` -> `cols=16`, `fattn-vec` `nthreads_KQ_q` |
+| `0006` | Zero-Spill MMQ | `J=8,16 -> (128,2,32)`; keeps `#35431` `Q4_K`/`Q5_K`/`Q6_K` `J=32..48 I=128` (`Q6_K J=24` at `I=64`); drops `J=64->32` override; traps dead HIP `NO_DEVICE_CODE` stubs via `__builtin_trap()` |
+| `0007` | Thin `mmvf` | Z-tiled `col_blocks_in_z` routing thin RDNA2 `F32`/`F16`/`BF16` matmuls (`B<=64`, `nrows<=128`) to `mmvf` |
+| `0008` | `Gated-DeltaNet` | Coalesced `float4` `S_v=128` Wave32 layout + `2 * nsm` (`80`-CU) launch, gated to `n_tokens <= 4 \|\| H * n_seqs * (S_v / 16) < 2 * nsm` |
+
+- **Superseded & dropped from `ee46715` (`0010..0012`):** `Qwen3.5` `ssm_conv_state` & GDN prologue fusion (`#33868`/`#34076`/`#34386`/`#34787`), `RMS_NORM -> MUL` `Q8_1` scratch (`#34122`), and `Q2_K`/`Q4_0`/`Q4_1`/`IQ2_XS`/`IQ2_S` MMQ layouts (`#35431`/`#35103`/`#35243`) are upstream in `b13665`.
+- **Use `-DGGML_HIP_NO_VMM=ON`** (not legacy `GGML_ROCM_NO_VMM`). See [`../benchmarks/b13665_rebase_868803eb.md`](../benchmarks/b13665_rebase_868803eb.md) for Gate A–D results (`25,551/25,551` `test-backend-ops`, `Mean KLD = 0.000000` on `f16` KV).
+
+---
+
+## Historical Archive: Phases 0–5 (`ee46715` / `b12927`, Superseded by `b13665` Above)
+
+- **Archived Codebase Base & Stack:** Upstream `llama.cpp` commit `ee46715` (`b12927`) -> commits `29a7f76..4e7c7f2` (`14` atomic patches, `28` files strictly inside `ggml/src/ggml-cuda/`, `+4,264 / -485` lines)
+- **Archived Evaluation Models (`Qwen3.5` hybrid Gated-DeltaNet + gated-attention MTP models, `D = 256`, `gqa_ratio = 6` on 27B and `4` on 9B):**
   - `Qwen3.5-9B-MTP-UD-Q4_K_XL.gguf` (`5.8 GiB`, `Q4_K`/`Q6_K`)
   - `Qwen3.5-9B-MTP-UD-IQ3_XXS.gguf` (`4.1 GiB`, `3.0625 bpw`)
   - `Qwen3.5-27B-MTP-UD-IQ3_XXS.gguf` (`11.36 GiB`, `block_count=65`, `24Q/4KV`, `48` GDN + `16` Attention + `1` MTP)
