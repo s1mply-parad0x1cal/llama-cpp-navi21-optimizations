@@ -1,0 +1,7 @@
+builds/
+build/
+build-*/
+worktrees/
+results/
+gfx1030-optimizations/
+.rocprofv3/

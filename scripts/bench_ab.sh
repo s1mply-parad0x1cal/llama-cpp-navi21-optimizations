@@ -398,6 +398,25 @@ PYEOF
     sleep 1
 }
 
+# Write raw llama-bench JSONL to disk atomically per invocation so parser errors
+# never discard completed GPU captures.
+run_bench_capture() {
+    local out_file="$1"
+    shift
+    local tmp_out
+    tmp_out=$(mktemp "${out_file}.XXXXXX")
+    if run_isolated "$BUILD_DIR/bin/llama-bench" "$@" > "$tmp_out"; then
+        cat "$tmp_out" >> "$out_file"
+        rm -f "$tmp_out"
+    else
+        local rc=$?
+        echo "ERROR: llama-bench failed (rc=$rc); preserving partial capture at $tmp_out" >&2
+        cat "$tmp_out" >> "$out_file" || true
+        rm -f "$tmp_out"
+        return "$rc"
+    fi
+}
+
 for spec in $MODEL_FILTER; do
     MPATH=$(get_model_path "$spec")
     MKEY=$(get_model_slug "$spec")
@@ -414,30 +433,54 @@ for spec in $MODEL_FILTER; do
 
     # 1) d=0 q8_0/q8_0: consolidate bulk prefill (pp512), short-prompt (pp16..64), and decode (tg128) in 1 model load
     if [ "$MODE" = "full" ]; then
-        run_isolated "$BUILD_DIR/bin/llama-bench" \
+        run_bench_capture "$BENCH_OUT" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 16,24,32,64,512 -n 128 -d 0 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
+            -t "$THREADS" -p 16,24,32,64,512 -n 128 -d 0 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl
 
         start_vram_sampler "$OUT_DIR/${MKEY}_bench_d8k16k_vram.json"
-        run_isolated "$BUILD_DIR/bin/llama-bench" \
+        run_bench_capture "$BENCH_OUT" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 2,3,4,8 -n 128 -d 8192,16384 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
+            -t "$THREADS" -p 2,3,4,8 -n 128 -d 8192,16384 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl
         stop_vram_sampler
 
-        run_isolated "$BUILD_DIR/bin/llama-bench" \
+        run_bench_capture "$BENCH_OUT" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 512 -n 128 -d 0 -ctk q4_0 -ctv q4_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
+            -t "$THREADS" -p 512 -n 128 -d 0 -ctk q4_0 -ctv q4_0 -r "$REPS" -o jsonl
 
-        run_isolated "$BUILD_DIR/bin/llama-bench" \
+        run_bench_capture "$BENCH_OUT" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 2,3,4,8 -n 128 -d 8192,16384 -ctk q4_0 -ctv q4_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
+            -t "$THREADS" -p 2,3,4,8 -n 128 -d 8192,16384 -ctk q4_0 -ctv q4_0 -r "$REPS" -o jsonl
     else
-        run_isolated "$BUILD_DIR/bin/llama-bench" \
+        run_bench_capture "$BENCH_OUT" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 16,32,64,512 -n 128 -d 0 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
-        run_isolated "$BUILD_DIR/bin/llama-bench" \
+            -t "$THREADS" -p 16,32,64,512 -n 128 -d 0 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl
+        run_bench_capture "$BENCH_OUT" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 2,4,8 -n 128 -d 8192 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
+            -t "$THREADS" -p 2,4,8 -n 128 -d 8192 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl
+    fi
+
+    # Non-destructive decoupled JSONL check (never modifies raw $BENCH_OUT)
+    if ! python3 - "$BENCH_OUT" <<'PY'
+import json, sys
+p = sys.argv[1]
+ok = bad = 0
+for ln in open(p, errors="replace"):
+    s = ln.strip()
+    if not s:
+        continue
+    try:
+        json.loads(s)
+        ok += 1
+    except json.JSONDecodeError:
+        bad += 1
+if bad or ok == 0:
+    print(f"WARNING: {p} has {ok} valid / {bad} non-JSON lines (raw capture preserved).", file=sys.stderr)
+    sys.exit(1)
+print(f"  [JSONL] {p}: {ok} valid rows")
+PY
+    then
+        echo "WARNING: Post-capture validation flagged $BENCH_OUT; raw capture kept intact." >&2
+>>>>>>> fa41da5 (chore: add .ignore/.rgignore, parallelize audit_hip_resources, add verify_fast & check_patches, harden bench_ab)
     fi
 
     if should_run_mtp "$MPATH"; then
@@ -452,3 +495,4 @@ for spec in $MODEL_FILTER; do
 done
 
 echo "Completed benchmark suite [$BACKEND / $TAG] -> $OUT_DIR"
+echo "Parse separately: \"$ROOT/scripts/parse_results.py\" <base_tag> \"$TAG\""
