@@ -125,14 +125,23 @@ Use [`AGENT_ADOPT_PROMPT.md`](./AGENT_ADOPT_PROMPT.md) to have a coding agent:
 git -C /path/to/llama.cpp worktree add -b gfx1030-opt /path/to/worktree 868803eb5
 git -C /path/to/worktree am -3 /path/to/llama-cpp-navi21-optimizations/patches/00*.patch
 
-# 2. Build Release for gfx1030 (adjust HIPCXX/HIP_PATH if needed)
+# 2. Build Release for gfx1030 (optional ccache + opt-in VERBOSE_REG_ANALYSIS=1)
+CACHE_ARGS=()
+if command -v ccache >/dev/null 2>&1; then
+  CACHE_ARGS+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache)
+fi
+HIP_FLAG_ARGS=()
+if [ "${VERBOSE_REG_ANALYSIS:-0}" = "1" ]; then
+  HIP_FLAG_ARGS+=(-DCMAKE_HIP_FLAGS=-Rpass-analysis=kernel-resource-usage)
+fi
 HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
 cmake -S /path/to/worktree -B /path/to/worktree/build-gfx1030 \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_HIP=ON -DGPU_TARGETS=gfx1030 \
   -DGGML_HIP_NO_VMM=ON -DGGML_CUDA_COMPRESSION_MODE=size \
   -DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q4_1-q4_1;q8_0-q8_0;f16-f16;bf16-bf16" \
-  -DGGML_NATIVE=ON -DGGML_CPU_REPACK=ON
+  -DGGML_NATIVE=ON -DGGML_CPU_REPACK=ON \
+  "${CACHE_ARGS[@]}" "${HIP_FLAG_ARGS[@]}"
 cmake --build /path/to/worktree/build-gfx1030 -j"$(nproc)" --target llama-bench llama-server llama-perplexity test-backend-ops
 
 # 3. Audit Wave32 / zero-spill telemetry & run HIP backend unit tests

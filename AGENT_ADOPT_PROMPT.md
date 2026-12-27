@@ -33,7 +33,7 @@ Follow these 5 phases strictly in order:
 ## Phase 3: Isolated Build, Gate A Audit & Unit Tests
 1. Build in a clean Release build directory inside the worktree using my live CMake flags plus:
    `-DGGML_HIP=ON -DGPU_TARGETS=gfx1030 -DGGML_HIP_NO_VMM=ON -DGGML_CUDA_COMPRESSION_MODE=size`
-   (Adjust `gfx1030` only if targeting `gfx1031`/`gfx1032`, and keep `GGML_CUDA_FA_QUANTS="q4_0-q4_0;q4_1-q4_1;q8_0-q8_0;f16-f16;bf16-bf16"` or `GGML_CUDA_FA_ALL_QUANTS=ON`).
+   (If `ccache` is installed, pass `-DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache`; keep `-Rpass-analysis=kernel-resource-usage` opt-in via `VERBOSE_REG_ANALYSIS=1`. Adjust `gfx1030` only if targeting `gfx1031`/`gfx1032`, and keep `GGML_CUDA_FA_QUANTS="q4_0-q4_0;q4_1-q4_1;q8_0-q8_0;f16-f16;bf16-bf16"` or `GGML_CUDA_FA_ALL_QUANTS=ON`).
 2. Run `scripts/audit_hip_resources.py <path/to/libggml-hip.so> --out-json gate_a.json --out-md gate_a.md --arch gfx1030` and verify:
    - `non_wave32_count = 0`
    - `0` scratch bytes and `0` VGPR/SGPR spills across all active kernel families (`mul_mat_vec_q`, `mul_mat_q`, `mul_mat_q_few`, `flash_attn_tile`, `flash_attn_ext_vec`, `flash_attn_ext_rdna2`, `gated_delta_net`/`fused_gdn`, `ssm_conv`, `mul_mat_vec_f`, `rms_norm_f32`, `unary_gated_op_kernel`).
