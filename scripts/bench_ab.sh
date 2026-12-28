@@ -488,7 +488,6 @@ print(f"  [JSONL] {p}: {ok} valid rows")
 PY
     then
         echo "WARNING: Post-capture validation flagged $BENCH_OUT; raw capture kept intact." >&2
->>>>>>> fa41da5 (chore: add .ignore/.rgignore, parallelize audit_hip_resources, add verify_fast & check_patches, harden bench_ab)
     fi
 
     if should_run_mtp "$MPATH"; then

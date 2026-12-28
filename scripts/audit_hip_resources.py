@@ -133,6 +133,36 @@ def demangle_names(names: list) -> list:
     return out if len(out) == len(names) else names
 
 
+def _validate_direct_amdgpu_arch(obj_path: str, arch: str) -> None:
+    res = subprocess.run(
+        [LLVM_READOBJ, "--file-headers", "--notes", obj_path],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"llvm-readobj failed on direct object {obj_path}: {res.stderr.strip()}")
+    if "EM_AMDGPU" not in res.stdout:
+        raise RuntimeError(f"No AMDHSA kernel metadata found in {obj_path} (not an EM_AMDGPU object)")
+    arch_l = arch.lower()
+    arch_u = arch.upper()
+    mach_flags = [m.lower() for m in re.findall(r"EF_AMDGPU_MACH_AMDGCN_([A-Z0-9_]+)", res.stdout)]
+    note_targets = re.findall(r"amdhsa\.target:\s*(\S+)", res.stdout)
+    flag_ok = arch_l in mach_flags
+    note_re = re.compile(rf"(?:^|[-_]){re.escape(arch_l)}(?:$|[-_])", re.IGNORECASE)
+    note_ok = any(note_re.search(t) for t in note_targets)
+    if not flag_ok and not note_ok:
+        found = []
+        if mach_flags:
+            found.append("flags=" + ",".join(mach_flags))
+        if note_targets:
+            found.append("targets=" + ",".join(note_targets))
+        detail = "; ".join(found) if found else "no architecture metadata"
+        raise RuntimeError(
+            f"Direct AMDGPU object {obj_path} architecture mismatch: expected '{arch}' ({arch_u}), found {detail}"
+        )
+
+
 def _read_hsaco_batch(batch: list) -> list:
     res = subprocess.run(
         [LLVM_READOBJ, "--notes", *batch],
@@ -179,6 +209,7 @@ def main():
                 os.makedirs(t_dir, exist_ok=True)
                 hsacos.extend(extract_gfx1030_hsacos(fatbin_bytes, t_dir, args.arch))
             elif args.obj and target.endswith(".o"):
+                _validate_direct_amdgpu_arch(target, args.arch)
                 direct_objs.append(target)
             elif proc.returncode != 0:
                 raise RuntimeError(f"llvm-objcopy failed on {target}: {proc.stderr.strip()}")

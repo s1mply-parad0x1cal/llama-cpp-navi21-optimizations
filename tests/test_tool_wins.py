@@ -208,8 +208,88 @@ def test_bench_ab_preserves_tmp_on_append_failure() -> None:
         assert '"avg_ts":42.0' in leftovers[0].read_text(), leftovers[0].read_text()
 
 
+def test_audit_validates_direct_amdgpu_obj_arch() -> None:
+    llvm_mc = shutil.which("llvm-mc")
+    if not llvm_mc:
+        raise RuntimeError("llvm-mc not found for AMDGPU direct object arch test")
+    asm = (
+        '.text\n'
+        '.globl test_kern\n'
+        '.p2align 8\n'
+        '.type test_kern,@function\n'
+        'test_kern:\n'
+        '  s_endpgm\n'
+        '.amdgpu_metadata\n'
+        '---\n'
+        'amdhsa.version:\n'
+        '  - 1\n'
+        '  - 2\n'
+        'amdhsa.target: amdgcn-amd-amdhsa--{arch}\n'
+        'amdhsa.kernels:\n'
+        '  - .name: test_kern\n'
+        '    .symbol: test_kern.kd\n'
+        '    .kernarg_segment_size: 0\n'
+        '    .group_segment_fixed_size: 0\n'
+        '    .private_segment_fixed_size: 0\n'
+        '    .kernarg_segment_align: 4\n'
+        '    .wavefront_size: 32\n'
+        '    .sgpr_count: 8\n'
+        '    .vgpr_count: 8\n'
+        '    .max_flat_workgroup_size: 256\n'
+        '    .vgpr_spill_count: 0\n'
+        '    .sgpr_spill_count: 0\n'
+        '...\n'
+        '.end_amdgpu_metadata\n'
+    )
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        for arch in ("gfx1100", "gfx1030"):
+            s = t / f"{arch}.s"
+            o = t / f"{arch}.o"
+            s.write_text(asm.format(arch=arch))
+            subprocess.run(
+                [llvm_mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={arch}", "-filetype=obj", str(s), "-o", str(o)],
+                check=True,
+            )
+        bad = subprocess.run(
+            [
+                "python3",
+                str(SCRIPTS / "audit_hip_resources.py"),
+                "--obj",
+                str(t / "gfx1100.o"),
+                "--arch",
+                "gfx1030",
+                "--out-json",
+                str(t / "bad.json"),
+                "--out-md",
+                str(t / "bad.md"),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert bad.returncode != 0 and "architecture mismatch" in bad.stderr, bad.stdout + bad.stderr
+        ok = subprocess.run(
+            [
+                "python3",
+                str(SCRIPTS / "audit_hip_resources.py"),
+                "--obj",
+                str(t / "gfx1030.o"),
+                "--arch",
+                "gfx1030",
+                "--out-json",
+                str(t / "ok.json"),
+                "--out-md",
+                str(t / "ok.md"),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert ok.returncode == 0 and "Audited 1 kernels" in ok.stdout, ok.stdout + ok.stderr
+
+
 if __name__ == "__main__":
     test_audit_rejects_host_only_obj()
+    test_audit_validates_direct_amdgpu_obj_arch()
     test_verify_fast_relinks_hip_before_ops()
     test_check_patches_relative_dir_and_sequential_conflict()
     test_check_patches_dependent_series_and_first_patch_failure()
