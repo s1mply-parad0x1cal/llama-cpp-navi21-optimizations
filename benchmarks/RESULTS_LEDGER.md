@@ -1,5 +1,19 @@
 # Optimization Results Ledger — AMD Navi 21 (`gfx1030`, RX 6900 XT 16 GB)
 
+> [!NOTE]
+> **Historical `ee46715` (`b12927`) archive only.** For the current `b13665` (`868803eb5..8e0a273e3`, 8-patch) dataset, read [`b13665_rebase_868803eb.md`](./b13665_rebase_868803eb.md) instead.
+> Use line-range reads below to avoid pulling this 118 KB legacy ledger into context.
+
+## Quick Table of Contents (Historical `ee46715`)
+- [Phase 0 — Stock Upstream Baseline (`ee46715` vs. RADV)](#phase-0--stock-upstream-baseline-ee46715-hip-baseline-vs-vulkan-baseline-radv) (lines 24–148)
+- [Phase 1 — `MMVQ_PARAMETERS_RDNA2` & Wave32 DPP](#phase-1--wave32-audit-mmvq_parameters_rdna2-tuning--native-dpp-reductions-m7_1ab) (lines 154–338)
+- [Phase 2 — FlashAttention Scratch Elimination & Wave32 Tile/Vec](#phase-2--flashattention-gfx1030-scratch-elimination--wave32-tilevec-tuning-96a3a6b-d60bd26) (lines 339–525)
+- [Phase 3 — MMQ / Quantized Matmul & Dequantization](#phase-3--mmq--quantized-matmul--dequantization-gfx1030-tuning) (lines 526–722)
+- [Phase 4 — `v_dot8` INT4 Dot Product & `pp64` Grid Saturation](#phase-4--native-v_dot8_i32_i4--v_dot8_u32_u4-8-way-int4-dot-product--pp64-grid-saturation) (lines 723–933)
+- [Phase 5 — `Qwen3.5` GDN/SSM Fusion, `Q8_1` Epilogues & F16 KV FA](#phase-5--qwen35-hybrid-gated-deltanet--ssm_conv-fusion-q8_1-epilogue-cache--f16-kv-flashattention) (lines 934–end)
+
+---
+
 - **Hardware Target:** RX 6900 XT (`gfx1030`, `80` CUs, Wave32, `128 MiB` MALL/L3, `512 GB/s` GDDR6, `255 W` socket PPT / `-50 mV` UV)
 - **Upstream Pin:** `ee46715` (`b12927`)
 - **Models:** `Qwen3.5-9B-MTP-UD-Q4_K_XL` (`5.8 GiB`), `Qwen3.5-9B-MTP-UD-IQ3_XXS` (`4.1 GiB`), `Qwen3.5-27B-MTP-UD-IQ3_XXS` (`11.36 GiB`)
