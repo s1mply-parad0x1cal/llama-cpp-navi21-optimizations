@@ -40,9 +40,31 @@ if [ "${#COMBINED[@]}" -ne 1 ]; then
     exit 1
 fi
 
-echo "Checking patch series (${#SERIES[@]} patches) on $TARGET_REPO ..."
-git -C "$TARGET_REPO" apply --check "${SERIES[@]}"
-echo "  OK: 00*.patch series applies cleanly"
+check_sequential_list() {
+    local label="$1"
+    shift
+    local tmp_idx
+    tmp_idx=$(mktemp "${TMPDIR:-/tmp}/check_patches_idx.XXXXXX")
+    rm -f "$tmp_idx"
+    if ! (
+        export GIT_INDEX_FILE="$tmp_idx"
+        trap 'rm -f "$tmp_idx"' EXIT
+        git -C "$TARGET_REPO" read-tree HEAD || exit 1
+        local p
+        for p in "$@"; do
+            git -C "$TARGET_REPO" apply --cached "$p" || exit 1
+        done
+    ); then
+        rm -f "$tmp_idx"
+        echo "ERROR: Sequential apply failed ($label)" >&2
+        return 1
+    fi
+    rm -f "$tmp_idx"
+    echo "  OK: $label"
+}
+
+echo "Checking patch series (${#SERIES[@]} patches, sequential isolated index) on $TARGET_REPO ..."
+check_sequential_list "00*.patch series" "${SERIES[@]}"
 
 echo "Checking combined patch ($(basename "${COMBINED[0]}")) on $TARGET_REPO ..."
 git -C "$TARGET_REPO" apply --check "${COMBINED[0]}"
@@ -62,22 +84,7 @@ check_sequential_pair() {
     local patch_a="$1"
     local patch_b="$2"
     local label="$3"
-    local tmp_idx
-    tmp_idx=$(mktemp "${TMPDIR:-/tmp}/check_patches_idx.XXXXXX")
-    rm -f "$tmp_idx"
-    if ! (
-        export GIT_INDEX_FILE="$tmp_idx"
-        trap 'rm -f "$tmp_idx"' EXIT
-        git -C "$TARGET_REPO" read-tree HEAD
-        git -C "$TARGET_REPO" apply --cached "$patch_a"
-        git -C "$TARGET_REPO" apply --cached "$patch_b"
-    ); then
-        rm -f "$tmp_idx"
-        echo "ERROR: Sequential composition failed ($label)" >&2
-        return 1
-    fi
-    rm -f "$tmp_idx"
-    echo "  OK: $label"
+    check_sequential_list "$label" "$patch_a" "$patch_b"
 }
 
 if [ -n "$WITH_DIR" ]; then

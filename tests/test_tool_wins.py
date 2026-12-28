@@ -123,7 +123,53 @@ def test_check_patches_relative_dir_and_sequential_conflict() -> None:
             capture_output=True,
             text=True,
         )
-        assert bad.returncode != 0 and "Sequential composition failed" in bad.stderr, bad.stdout + bad.stderr
+        assert bad.returncode != 0 and "Sequential apply failed" in bad.stderr, bad.stdout + bad.stderr
+        assert (repo / "f.txt").read_text() == "line1\nline2\nline3\n"
+
+
+def test_check_patches_dependent_series_and_first_patch_failure() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        repo = t / "repo"
+        pdir = t / "series"
+        repo.mkdir()
+        pdir.mkdir()
+        _init_git_repo(repo)
+        # Dependent 2-patch series: 0002 edits line introduced by 0001.
+        (pdir / "0001-step1.patch").write_text(
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2_step1\n line3\n"
+        )
+        (pdir / "0002-step2.patch").write_text(
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n line1\n-line2_step1\n+line2_step2\n line3\n"
+        )
+        (pdir / "combined-dep.patch").write_text(
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2_step2\n line3\n"
+        )
+        ok = subprocess.run(
+            [str(SCRIPTS / "check_patches.sh"), str(repo)],
+            env=dict(os.environ, PATCH_DIR=str(pdir)),
+            capture_output=True,
+            text=True,
+        )
+        assert ok.returncode == 0, ok.stdout + ok.stderr
+
+        # Broken 0001 followed by valid 0002 must fail (must not mask 0001 error!)
+        bad_a = t / "bad_a.patch"
+        good_b = t / "good_b.patch"
+        bad_a.write_text("--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n line1\n-NO_MATCH\n+X\n line3\n")
+        good_b.write_text("--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2_B\n line3\n")
+        cp_text = (SCRIPTS / "check_patches.sh").read_text()
+        start = cp_text.index("check_sequential_list() {")
+        end = cp_text.index("\necho \"Checking patch series", start)
+        fn_src = cp_text[start:end]
+        runner = (
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f'TARGET_REPO="{repo}"\n'
+            f"{fn_src}\n"
+            f'check_sequential_list "bad_a -> good_b" "{bad_a}" "{good_b}"\n'
+        )
+        res = subprocess.run(["bash", "-c", runner], capture_output=True, text=True)
+        assert res.returncode != 0 and "Sequential apply failed" in res.stderr, res.stdout + res.stderr
         assert (repo / "f.txt").read_text() == "line1\nline2\nline3\n"
 
 
@@ -166,5 +212,6 @@ if __name__ == "__main__":
     test_audit_rejects_host_only_obj()
     test_verify_fast_relinks_hip_before_ops()
     test_check_patches_relative_dir_and_sequential_conflict()
+    test_check_patches_dependent_series_and_first_patch_failure()
     test_bench_ab_preserves_tmp_on_append_failure()
     print("OK: all navi21 tool-wins regression tests passed")
