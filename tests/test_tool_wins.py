@@ -287,11 +287,115 @@ def test_audit_validates_direct_amdgpu_obj_arch() -> None:
         assert ok.returncode == 0 and "Audited 1 kernels" in ok.stdout, ok.stdout + ok.stderr
 
 
+def _make_offload_bundle(hsaco_bytes: bytes, arch: str) -> bytes:
+    import struct
+    triple = f"hipv4-amdgcn-amd-amdhsa--{arch}".encode("utf-8")
+    magic = b"__CLANG_OFFLOAD_BUNDLE__"
+    # header: magic + num_entries(u64) + entry(offset u64, size u64, triple_len u64) + triple
+    header_size = len(magic) + 8 + 24 + len(triple)
+    return (
+        magic
+        + struct.pack("<Q", 1)
+        + struct.pack("<QQQ", header_size, len(hsaco_bytes), len(triple))
+        + triple
+        + hsaco_bytes
+    )
+
+
+def test_audit_rejects_mixed_obj_with_wrong_arch_fatbin() -> None:
+    llvm_mc = shutil.which("llvm-mc")
+    llvm_objcopy = shutil.which("llvm-objcopy")
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not (llvm_mc and llvm_objcopy and cc):
+        raise RuntimeError("llvm-mc/llvm-objcopy/cc required for mixed fatbin test")
+    asm = (
+        '.text\n.globl test_kern\n.p2align 8\n.type test_kern,@function\n'
+        'test_kern:\n  s_endpgm\n.amdgpu_metadata\n---\n'
+        'amdhsa.version:\n  - 1\n  - 2\n'
+        'amdhsa.target: amdgcn-amd-amdhsa--{arch}\n'
+        'amdhsa.kernels:\n  - .name: test_kern\n    .symbol: test_kern.kd\n'
+        '    .kernarg_segment_size: 0\n    .group_segment_fixed_size: 0\n'
+        '    .private_segment_fixed_size: 0\n    .kernarg_segment_align: 4\n'
+        '    .wavefront_size: 32\n    .sgpr_count: 8\n    .vgpr_count: 8\n'
+        '    .max_flat_workgroup_size: 256\n    .vgpr_spill_count: 0\n'
+        '    .sgpr_spill_count: 0\n...\n.end_amdgpu_metadata\n'
+    )
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        stub_c = t / "stub.c"
+        stub_c.write_text("int stub(void) { return 0; }\n")
+        wrapped = {}
+        for arch in ("gfx1030", "gfx1100"):
+            s = t / f"{arch}.s"
+            hsaco = t / f"{arch}.hsaco"
+            fb = t / f"{arch}.fb"
+            obj = t / f"{arch}_fat.o"
+            s.write_text(asm.format(arch=arch))
+            subprocess.run(
+                [llvm_mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={arch}", "-filetype=obj", str(s), "-o", str(hsaco)],
+                check=True,
+            )
+            fb.write_bytes(_make_offload_bundle(hsaco.read_bytes(), arch))
+            subprocess.run([cc, "-c", str(stub_c), "-o", str(obj)], check=True)
+            subprocess.run([llvm_objcopy, "--add-section", f".hip_fatbin={fb}", str(obj)], check=True)
+            wrapped[arch] = obj
+        bad = subprocess.run(
+            [
+                "python3",
+                str(SCRIPTS / "audit_hip_resources.py"),
+                "--obj",
+                str(wrapped["gfx1030"]),
+                "--obj",
+                str(wrapped["gfx1100"]),
+                "--arch",
+                "gfx1030",
+                "--out-json",
+                str(t / "mix.json"),
+                "--out-md",
+                str(t / "mix.md"),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert bad.returncode != 0 and "gfx1100_fat.o" in bad.stderr, bad.stdout + bad.stderr
+
+
+def test_check_patches_subdir_detects_fileset_mismatch() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        repo = t / "repo"
+        pdir = t / "patches"
+        sub = t / "scripts"
+        repo.mkdir()
+        pdir.mkdir()
+        sub.mkdir()
+        _init_git_repo(repo)
+        (repo / "g.txt").write_text("g1\ng2\ng3\n")
+        subprocess.run(["git", "-C", str(repo), "add", "g.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add g"], check=True)
+        (pdir / "0001-f.patch").write_text(
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2_F\n line3\n"
+        )
+        (pdir / "combined-g.patch").write_text(
+            "--- a/g.txt\n+++ b/g.txt\n@@ -1,3 +1,3 @@\n g1\n-g2\n+g2_G\n g3\n"
+        )
+        res = subprocess.run(
+            [str(SCRIPTS / "check_patches.sh"), str(repo)],
+            cwd=str(sub),
+            env=dict(os.environ, PATCH_DIR=str(pdir)),
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode != 0 and "File list mismatch" in res.stderr, res.stdout + res.stderr
+
+
 if __name__ == "__main__":
     test_audit_rejects_host_only_obj()
     test_audit_validates_direct_amdgpu_obj_arch()
+    test_audit_rejects_mixed_obj_with_wrong_arch_fatbin()
     test_verify_fast_relinks_hip_before_ops()
     test_check_patches_relative_dir_and_sequential_conflict()
     test_check_patches_dependent_series_and_first_patch_failure()
+    test_check_patches_subdir_detects_fileset_mismatch()
     test_bench_ab_preserves_tmp_on_append_failure()
     print("OK: all navi21 tool-wins regression tests passed")

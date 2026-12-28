@@ -71,8 +71,8 @@ git -C "$TARGET_REPO" apply --check "${COMBINED[0]}"
 echo "  OK: combined patch applies cleanly"
 
 # Verify series and combined diff touch identical file sets (ignoring patch metadata/headers)
-series_files=$(git apply --stat "${SERIES[@]}" | awk '/\|/{print $1}' | LC_ALL=C sort -u)
-comb_files=$(git apply --stat "${COMBINED[0]}" | awk '/\|/{print $1}' | LC_ALL=C sort -u)
+series_files=$(git -C "$TARGET_REPO" apply --stat "${SERIES[@]}" | awk '/\|/{print $1}' | LC_ALL=C sort -u)
+comb_files=$(git -C "$TARGET_REPO" apply --stat "${COMBINED[0]}" | awk '/\|/{print $1}' | LC_ALL=C sort -u)
 if [ "$series_files" != "$comb_files" ]; then
     echo "ERROR: File list mismatch between 00*.patch series and combined patch!" >&2
     diff -u <(printf '%s\n' "$series_files") <(printf '%s\n' "$comb_files") || true

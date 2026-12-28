@@ -207,7 +207,10 @@ def main():
                     fatbin_bytes = f.read()
                 t_dir = os.path.join(tmpd, f"t{t_idx}")
                 os.makedirs(t_dir, exist_ok=True)
-                hsacos.extend(extract_gfx1030_hsacos(fatbin_bytes, t_dir, args.arch))
+                extracted = extract_gfx1030_hsacos(fatbin_bytes, t_dir, args.arch)
+                if not extracted:
+                    raise RuntimeError(f"No {args.arch} ELF objects extracted from .hip_fatbin in {target}")
+                hsacos.extend(extracted)
             elif args.obj and target.endswith(".o"):
                 _validate_direct_amdgpu_arch(target, args.arch)
                 direct_objs.append(target)
