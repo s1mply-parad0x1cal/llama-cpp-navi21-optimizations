@@ -412,12 +412,12 @@ for spec in $MODEL_FILTER; do
     BENCH_OUT="$OUT_DIR/${MKEY}_bench.jsonl"
     rm -f "$BENCH_OUT"
 
-    # 1) d=0: bulk prefill (pp512) + single-token decode (tg128) for q8_0/q8_0
-    run_isolated "$BUILD_DIR/bin/llama-bench" \
-        -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
-        -t "$THREADS" -p 512 -n 128 -d 0 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
-
+    # 1) d=0 q8_0/q8_0: consolidate bulk prefill (pp512), short-prompt (pp16..64), and decode (tg128) in 1 model load
     if [ "$MODE" = "full" ]; then
+        run_isolated "$BUILD_DIR/bin/llama-bench" \
+            -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
+            -t "$THREADS" -p 16,24,32,64,512 -n 128 -d 0 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
+
         start_vram_sampler "$OUT_DIR/${MKEY}_bench_d8k16k_vram.json"
         run_isolated "$BUILD_DIR/bin/llama-bench" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
@@ -431,17 +431,13 @@ for spec in $MODEL_FILTER; do
         run_isolated "$BUILD_DIR/bin/llama-bench" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
             -t "$THREADS" -p 2,3,4,8 -n 128 -d 8192,16384 -ctk q4_0 -ctv q4_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
-
-        run_isolated "$BUILD_DIR/bin/llama-bench" \
-            -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 16,24,32,64 -n 0 -d 0 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
     else
         run_isolated "$BUILD_DIR/bin/llama-bench" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 2,4,8 -n 128 -d 8192 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
+            -t "$THREADS" -p 16,32,64,512 -n 128 -d 0 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
         run_isolated "$BUILD_DIR/bin/llama-bench" \
             -m "$MPATH" -dev "$DEVICE_NAME" -sm none -mg 0 -ngl 99 -fa 1 -lm none \
-            -t "$THREADS" -p 16,32,64 -n 0 -d 0 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
+            -t "$THREADS" -p 2,4,8 -n 128 -d 8192 -ctk q8_0 -ctv q8_0 -r "$REPS" -o jsonl >> "$BENCH_OUT"
     fi
 
     if should_run_mtp "$MPATH"; then

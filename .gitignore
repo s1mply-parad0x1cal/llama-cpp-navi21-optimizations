@@ -17,7 +17,6 @@ scripts/__pycache__/
 scripts/ablate_phase*.sh
 scripts/run_phase*_rocprof.sh
 scripts/bench_phase.sh
-scripts/gpu_guard.sh
 scripts/summarize_phase0.py
 *.hsaco
 *.logits
