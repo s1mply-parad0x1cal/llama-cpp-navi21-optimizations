@@ -5,7 +5,7 @@ set -euo pipefail
 # Uses DRM sysfs gpu_busy_percent (no /proc/*/fdinfo/* walk) and stdin-piped
 # llama-swap /running JSON (no /tmp temp file). Never unloads or restarts services.
 
-LLAMA_SWAP_URL="${LLAMA_SWAP_URL:-http://127.0.0.1:18080}"
+LLAMA_SWAP_URL="${LLAMA_SWAP_URL-http://127.0.0.1:18080}"
 MAX_VRAM_USED_BYTES="${MAX_VRAM_USED_BYTES:-4200000000}" # ~3.91 GiB
 MAX_GFX_BUSY="${MAX_GFX_BUSY:-45}"
 MAX_IDLE_POWER_W="${MAX_IDLE_POWER_W:-90}"

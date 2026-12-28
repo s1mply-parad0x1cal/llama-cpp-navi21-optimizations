@@ -99,6 +99,16 @@ def test_router_fail_closed() -> None:
         r = _run(base_env)
         assert r.returncode == 0, r.stdout + r.stderr
 
+        # Explicitly empty LLAMA_SWAP_URL='' disables router check even without curl -> PASS
+        r = _run({**base_env, "PATH": str(no_curl_bin), "LLAMA_SWAP_URL": ""})
+        assert r.returncode == 0, r.stdout + r.stderr
+
+        # Unset LLAMA_SWAP_URL defaults to http://127.0.0.1:18080 and fails closed when unreachable -> FAIL
+        unset_env = {k: v for k, v in base_env.items() if k != "LLAMA_SWAP_URL"}
+        _mk_exec(bdir / "curl", "#!/usr/bin/env bash\nexit 7\n")
+        r = _run(unset_env)
+        assert r.returncode != 0 and "127.0.0.1:18080" in r.stderr, r.stdout + r.stderr
+
 
 def test_stale_gpu_busy_99_corroboration() -> None:
     with tempfile.TemporaryDirectory() as td:
