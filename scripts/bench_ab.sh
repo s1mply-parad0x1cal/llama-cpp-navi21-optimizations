@@ -406,13 +406,21 @@ run_bench_capture() {
     local tmp_out
     tmp_out=$(mktemp "${out_file}.XXXXXX")
     if run_isolated "$BUILD_DIR/bin/llama-bench" "$@" > "$tmp_out"; then
-        cat "$tmp_out" >> "$out_file"
-        rm -f "$tmp_out"
+        if cat "$tmp_out" >> "$out_file"; then
+            rm -f "$tmp_out"
+        else
+            echo "ERROR: Failed to append capture to $out_file; preserving $tmp_out" >&2
+            return 1
+        fi
     else
         local rc=$?
         echo "ERROR: llama-bench failed (rc=$rc); preserving partial capture at $tmp_out" >&2
-        cat "$tmp_out" >> "$out_file" || true
-        rm -f "$tmp_out"
+        if cat "$tmp_out" >> "$out_file"; then
+            rm -f "$tmp_out"
+        else
+            echo "ERROR: Failed to append partial capture to $out_file; preserving $tmp_out" >&2
+            return 1
+        fi
         return "$rc"
     fi
 }

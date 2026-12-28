@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""CPU-only regression tests for navi21 tool-wins scripts (PR #3 review fixes)."""
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+
+
+def _mk_exec(path: Path, body: str) -> Path:
+    path.write_text(body)
+    path.chmod(0o755)
+    return path
+
+
+def _init_git_repo(repo: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    (repo / "f.txt").write_text("line1\nline2\nline3\n")
+    subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+
+def test_audit_rejects_host_only_obj() -> None:
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not cc:
+        raise RuntimeError("No C compiler found to build host-only test object")
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        src = t / "host.c"
+        obj = t / "host.o"
+        src.write_text("int host_fn(int x) { return x + 1; }\n")
+        subprocess.run([cc, "-c", str(src), "-o", str(obj)], check=True)
+        res = subprocess.run(
+            [
+                "python3",
+                str(SCRIPTS / "audit_hip_resources.py"),
+                "--obj",
+                str(obj),
+                "--out-json",
+                str(t / "out.json"),
+                "--out-md",
+                str(t / "out.md"),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode != 0 and "No AMDHSA kernel metadata" in res.stderr, res.stdout + res.stderr
+
+
+def test_verify_fast_relinks_hip_before_ops() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        sdir = t / "scripts"
+        bdir = t / "bin"
+        sdir.mkdir()
+        bdir.mkdir()
+        shutil.copy2(SCRIPTS / "verify_fast.sh", sdir / "verify_fast.sh")
+        (sdir / "verify_fast.sh").chmod(0o755)
+        log = t / "calls.log"
+        obj = t / "mmvq.cu.o"
+        obj.write_bytes(b"")
+        _mk_exec(bdir / "ninja", f'#!/usr/bin/env bash\necho ninja "$@" >> "{log}"\n')
+        _mk_exec(bdir / "test-backend-ops", f'#!/usr/bin/env bash\necho ops "$@" >> "{log}"\n')
+        # Stub audit_hip_resources.py returning 1 clean kernel
+        (sdir / "audit_hip_resources.py").write_text(
+            "import json, sys\n"
+            "oj = sys.argv[sys.argv.index('--out-json')+1]\n"
+            "om = sys.argv[sys.argv.index('--out-md')+1]\n"
+            "json.dump({'total_kernels':1,'non_wave32_count':0,'spill_or_scratch_count':0}, open(oj,'w'))\n"
+            "open(om,'w').write('# ok\\n')\n"
+        )
+        res = subprocess.run(
+            [str(sdir / "verify_fast.sh"), td, obj.name, "MUL_MAT", str(obj)],
+            env=dict(os.environ, PATH=f"{bdir}:{os.environ['PATH']}"),
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        calls = log.read_text().splitlines()
+        assert calls == [
+            f"ninja -C {td} {obj.name}",
+            f"ninja -C {td} ggml-hip test-backend-ops",
+            "ops test -b ROCm0 -o MUL_MAT",
+        ], calls
+
+
+def test_check_patches_relative_dir_and_sequential_conflict() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        repo = t / "repo"
+        p1 = t / "p1"
+        p2 = t / "p2"
+        repo.mkdir()
+        p1.mkdir()
+        p2.mkdir()
+        _init_git_repo(repo)
+        patch_a = "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2_A\n line3\n"
+        patch_b = "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2_B\n line3\n"
+        (p1 / "0001-a.patch").write_text(patch_a)
+        (p1 / "combined-a.patch").write_text(patch_a)
+        (p2 / "combined-b.patch").write_text(patch_b)
+
+        # Relative PATCH_DIR alone must succeed
+        ok = subprocess.run(
+            [str(SCRIPTS / "check_patches.sh"), str(repo)],
+            cwd=str(t),
+            env=dict(os.environ, PATCH_DIR="p1"),
+            capture_output=True,
+            text=True,
+        )
+        assert ok.returncode == 0, ok.stdout + ok.stderr
+
+        # Conflicting second patch must fail sequential composition
+        bad = subprocess.run(
+            [str(SCRIPTS / "check_patches.sh"), str(repo), "--with", "p2"],
+            cwd=str(t),
+            env=dict(os.environ, PATCH_DIR="p1"),
+            capture_output=True,
+            text=True,
+        )
+        assert bad.returncode != 0 and "Sequential composition failed" in bad.stderr, bad.stdout + bad.stderr
+        assert (repo / "f.txt").read_text() == "line1\nline2\nline3\n"
+
+
+def test_bench_ab_preserves_tmp_on_append_failure() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        bdir = t / "bin"
+        outd = t / "out"
+        bdir.mkdir()
+        outd.mkdir()
+        model = t / "mock.gguf"
+        model.write_bytes(b"")
+        _mk_exec(
+            bdir / "llama-bench",
+            '#!/usr/bin/env bash\necho \'{"type_k":"q8_0","avg_ts":42.0}\'\n',
+        )
+        # Extract and invoke run_bench_capture directly with a directory as out_file
+        # so `>> "$out_file"` deterministically fails and must preserve `$tmp_out`.
+        bench_text = (SCRIPTS / "bench_ab.sh").read_text()
+        start = bench_text.index("run_bench_capture() {")
+        end = bench_text.index("\nfor spec in", start)
+        fn_src = bench_text[start:end]
+        target_dir_as_file = outd / "cant_append.jsonl"
+        target_dir_as_file.mkdir()
+        runner = (
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f'BUILD_DIR="{t}"\n'
+            'run_isolated() { "$@"; }\n'
+            f"{fn_src}\n"
+            f'run_bench_capture "{target_dir_as_file}"\n'
+        )
+        p = subprocess.run(["bash", "-c", runner], capture_output=True, text=True)
+        assert p.returncode != 0 and "preserving" in p.stderr, p.stdout + p.stderr
+        leftovers = list(outd.glob("cant_append.jsonl.*"))
+        assert len(leftovers) == 1, leftovers
+        assert '"avg_ts":42.0' in leftovers[0].read_text(), leftovers[0].read_text()
+
+
+if __name__ == "__main__":
+    test_audit_rejects_host_only_obj()
+    test_verify_fast_relinks_hip_before_ops()
+    test_check_patches_relative_dir_and_sequential_conflict()
+    test_bench_ab_preserves_tmp_on_append_failure()
+    print("OK: all navi21 tool-wins regression tests passed")

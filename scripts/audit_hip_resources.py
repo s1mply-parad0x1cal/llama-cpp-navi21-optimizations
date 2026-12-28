@@ -200,6 +200,10 @@ def main():
 
     if filter_re is not None:
         raw_kernels = [k for k in raw_kernels if filter_re.search(str(k.get(".name", "")))]
+    if not raw_kernels:
+        if filter_re is not None:
+            raise RuntimeError(f"No AMDHSA kernels matched --filter '{args.filter}' in {input_label}")
+        raise RuntimeError(f"No AMDHSA kernel metadata found in {input_label} (missing .hip_fatbin or amdhsa.kernels notes)")
 
     mangled = [str(k.get(".name", "")) for k in raw_kernels]
     demangled = demangle_names(mangled)
